@@ -141,6 +141,29 @@ button, select { cursor: pointer; }
 .brand h1 { font-size: 17px; letter-spacing: 0; }
 .app-version { color: var(--text-muted); font-size: 11px; font-weight: 600; }
 .brand p { margin-top: 3px; color: var(--text-muted); font-size: 12px; }
+.brand-text { min-width: 0; flex: 1; }
+
+.sidebar-toggle {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    background: transparent;
+    color: var(--text-muted);
+}
+.sidebar-toggle:hover { border-color: var(--border); background: var(--surface-raised); color: var(--text); }
+.sidebar-toggle svg { transition: transform 0.15s ease; }
+
+/* 配置用完之后就不再占右侧笔记的宽度：收成一条只留图标与展开按钮的窄栏 */
+.app-shell.sidebar-collapsed { grid-template-columns: 56px minmax(0, 1fr); }
+.app-shell.sidebar-collapsed .sidebar { padding: 24px 10px; overflow: hidden; }
+.app-shell.sidebar-collapsed .sidebar > :not(.brand) { display: none; }
+.app-shell.sidebar-collapsed .brand { flex-direction: column; gap: 10px; padding: 0 0 18px; }
+.app-shell.sidebar-collapsed .brand-text { display: none; }
+.app-shell.sidebar-collapsed .sidebar-toggle svg { transform: rotate(180deg); }
 
 /* 品牌区下方常驻的「服务在跑 + 可以接 agent」芯片：只做可发现性，点开才展开细节 */
 .mcp-chip {

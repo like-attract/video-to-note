@@ -184,7 +184,7 @@ NOTE_IMAGE_REF_RE = re.compile(
     rf"(!\[[^\]]*\]\()\./(?:{FRAMES_DIR_NAME}|images)/([^)]+)\)"
 )
 
-app = FastAPI(title="VideoToNo API", version="1.4.8")
+app = FastAPI(title="VideoToNo API", version="1.5.0")
 
 
 def is_loopback_client(host: str | None) -> bool:

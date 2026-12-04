@@ -365,6 +365,7 @@ function bindEvents() {
         resetSubmitLabel();
     });
     initThemeControl();
+    initSidebarToggle();
     window.addEventListener('beforeunload', () => {
         stopPolling();
         stopElapsedTimer();
@@ -640,7 +641,7 @@ function defaultPrefs() {
             processing_mode: 'restart',
             output_mode: 'note'
         },
-        ui: { theme: 'system', mcp_hint_seen: false },
+        ui: { theme: 'system', mcp_hint_seen: false, sidebar_collapsed: false },
         update: { ignored_version: '' }
     };
 }
@@ -820,6 +821,7 @@ function mergePrefs(stored) {
     }
     if (stored.ui && typeof stored.ui.theme === 'string') next.ui.theme = stored.ui.theme;
     if (stored.ui && stored.ui.mcp_hint_seen === true) next.ui.mcp_hint_seen = true;
+    if (stored.ui && stored.ui.sidebar_collapsed === true) next.ui.sidebar_collapsed = true;
     return next;
 }
 
@@ -950,6 +952,25 @@ function initThemeControl() {
         persistPrefs();
         applyTheme(prefs.ui.theme);
     });
+}
+
+function initSidebarToggle() {
+    bindListener('sidebarToggleBtn', 'click', () => {
+        prefs.ui.sidebar_collapsed = prefs.ui.sidebar_collapsed !== true;
+        persistPrefs();
+        applySidebarCollapsed();
+    });
+    applySidebarCollapsed();
+}
+
+function applySidebarCollapsed() {
+    const shell = document.querySelector('.app-shell');
+    const button = byId('sidebarToggleBtn');
+    if (!shell || !button) return;
+    const collapsed = prefs.ui.sidebar_collapsed === true;
+    shell.classList.toggle('sidebar-collapsed', collapsed);
+    button.setAttribute('aria-expanded', String(!collapsed));
+    button.title = collapsed ? '展开配置栏' : '收起配置栏';
 }
 
 function applyTheme(theme) {

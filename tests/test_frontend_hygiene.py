@@ -163,6 +163,16 @@ def test_every_bound_element_id_exists_in_the_page() -> None:
     assert not missing, f"script.js 绑定了页面里不存在的元素：{missing}"
 
 
+def test_sidebar_collapse_is_wired_and_remembered() -> None:
+    """配置栏要能收起，而且收起这个选择要记住——用户反馈配完之后它一直占着笔记的宽度。"""
+    assert 'id="sidebarToggleBtn"' in PAGE, "缺少收起/展开配置栏的按钮"
+    body = SCRIPT.split("function applySidebarCollapsed(", 1)[1].split("\n}\n", 1)[0]
+    assert "sidebar-collapsed" in body, "点了按钮却没切换收起状态"
+    assert "sidebar_collapsed" in SCRIPT, "收起状态没进偏好，重开页面又弹回来"
+    styles = (FRONTEND / "style.css").read_text(encoding="utf-8")
+    assert ".app-shell.sidebar-collapsed" in styles, "样式里没有收起态，按钮点了也不变窄"
+
+
 def _builtin_providers() -> dict[str, dict[str, str]]:
     config = SCRIPT.split("const PROVIDER_CONFIG = ", 1)[1]
     found: dict[str, dict[str, str]] = {}
