@@ -173,6 +173,23 @@ def test_sidebar_collapse_is_wired_and_remembered() -> None:
     assert ".app-shell.sidebar-collapsed" in styles, "样式里没有收起态，按钮点了也不变窄"
 
 
+def test_online_asr_settings_are_wired() -> None:
+    """在线转写要真的能选、能填、能随任务下发；服务清单只认后端那一份。"""
+    for element_id in (
+        "asrProvider",
+        "asrBaseUrl",
+        "asrModel",
+        "asrApiKey",
+        "asrKeyState",
+        "saveAsrKeyBtn",
+        "clearAsrKeyBtn",
+    ):
+        assert f'id="{element_id}"' in PAGE, f"识别设置里缺少 {element_id}"
+    assert "asr-providers" in SCRIPT, "在线服务清单必须来自后端，前端不自带默认值"
+    body = SCRIPT.split("function buildSummarizeConfig(", 1)[1].split("\n}\n", 1)[0]
+    assert "asr_config" in body, "提交任务时没把在线转写设置带上"
+
+
 def _builtin_providers() -> dict[str, dict[str, str]]:
     config = SCRIPT.split("const PROVIDER_CONFIG = ", 1)[1]
     found: dict[str, dict[str, str]] = {}

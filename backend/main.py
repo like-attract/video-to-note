@@ -68,6 +68,7 @@ from pydantic import BaseModel, Field, SecretStr
 
 from . import paraformer_asr, secret_box
 from . import asr_process
+from . import online_asr
 from . import update_check
 from .config_store import BiliCredentialsUnavailable, LLM_KEYS_FILE, ConfigStore
 from .llm_summarizer import (
@@ -360,18 +361,59 @@ async def run_transcription(
     title: str | None,
     cancel_event: Any,
     progress_callback: Any = None,
+    asr_config: "AsrConfig | None" = None,
 ) -> dict:
     """转写入口：打包版交给工人子进程，源码版在原进程里跑。
 
     CTranslate2 / sherpa-onnx 在打包环境里出过一次访问违例（崩的是整个进程，
     托盘和界面一起没，日志一个字都没留下），所以正式产物里的转写必须死在外头。
+
+    在线转写只有网络调用，不涉及会带走整个进程的那两个 native 库，所以留在主
+    进程里跑——顺带让密钥不必经过工人进程的管道。
     """
+    if asr_config is not None and online_asr.is_online_provider(asr_config.provider):
+        return await run_online_transcription(
+            media_path, asr_config, cancel_event, progress_callback
+        )
     if asr_process.use_child_process():
         return await asr_process.run_in_child(
             media_path, model_name, use_gpu, title, cancel_event, progress_callback
         )
     return await run_transcription_local(
         media_path, model_name, use_gpu, title, cancel_event, progress_callback
+    )
+
+
+async def run_online_transcription(
+    media_path: Path,
+    asr_config: "AsrConfig",
+    cancel_event: Any,
+    progress_callback: Any = None,
+) -> dict:
+    """在线转写：页面里填的 Key 优先，否则按接口地址取本机加密存的那份。"""
+    provider = (asr_config.provider or "").strip().lower()
+    base_url = online_asr.normalize_base_url(provider, asr_config.base_url)
+    api_key = (asr_config.api_key or "").strip()
+    if not api_key:
+        resolved = config_store.resolve_stored_key(base_url=base_url)
+        api_key = str(resolved.get("api_key") or "")
+        if not api_key:
+            reason = str(resolved.get("reason") or "")
+            hint = (
+                "本机存的那份解不开，请重新填写"
+                if reason in {"decrypt_failed", "corrupt_keys_file"}
+                else "请在识别设置里填写，或先保存到本机"
+            )
+            raise RuntimeError(f"在线转写没有可用的 API Key：{hint}")
+    return await online_asr.transcribe(
+        media_path,
+        provider=provider,
+        base_url=base_url,
+        model=asr_config.model,
+        api_key=api_key,
+        work_dir=media_path.parent,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
     )
 
 
@@ -522,6 +564,19 @@ class LLMConfig(BaseModel):
     custom_model_name: str | None = None
 
 
+class AsrConfig(BaseModel):
+    """在线转写设置；provider 为空表示仍然用本机模型。
+
+    api_key 只在这次请求里用：页面填的那份不落盘，留空则由后端按接口地址取本机
+    加密保存的那份。
+    """
+
+    provider: str = ""
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+
+
 class SummarizeRequest(BaseModel):
     video_url: str = ""
     upload_task_id: str | None = None
@@ -538,6 +593,7 @@ class SummarizeRequest(BaseModel):
     screenshot_interval: int = Field(default=30, ge=5, le=300)
     whisper_model: str = "base"
     use_gpu: bool = False
+    asr_config: AsrConfig = Field(default_factory=AsrConfig)
     # B 站分 P 显式选择（页码从 1 起）；None/空 = 按 URL ?p=N 规则（缺省全部）
     bilibili_pages: list[int] | None = None
     bilibili_cookie: BilibiliCookie | None = None
@@ -555,6 +611,7 @@ class TranscribeRequest(BaseModel):
     prefer_subtitles: bool = True
     whisper_model: str = "base"
     use_gpu: bool = False
+    asr_config: AsrConfig = Field(default_factory=AsrConfig)
     # B 站分 P 显式选择（页码从 1 起）；None/空 = 按 URL ?p=N 规则（缺省全部）
     bilibili_pages: list[int] | None = None
     bilibili_cookie: BilibiliCookie | None = None
@@ -903,7 +960,11 @@ async def start_transcribe(request: TranscribeRequest) -> dict[str, str | None]:
 async def submit_video_task(
     request: SummarizeRequest, origin: str
 ) -> dict[str, str | None]:
-    if request.whisper_model not in ASR_MODELS:
+    provider = (request.asr_config.provider or "").strip().lower()
+    if provider:
+        if provider not in online_asr.PROVIDERS:
+            raise HTTPException(status_code=422, detail="不支持的在线转写服务")
+    elif request.whisper_model not in ASR_MODELS:
         raise HTTPException(status_code=422, detail="不支持的转写模型")
     uploaded_task = None
     if request.upload_task_id:
@@ -1111,6 +1172,28 @@ async def get_task_transcript(
         "transcript_quality": payload.get("quality"),
         "segment_count": len(segments),
         "segments": segments,
+    }
+
+
+@app.get("/api/asr-providers")
+async def asr_providers() -> dict[str, Any]:
+    """在线转写服务的默认地址 / 模型 / 体积上限。
+
+    前端只按这里渲染，不自带一份默认值——两边各写一份就是下一次"页面上选的是新
+    地址、请求打到旧地址"的种子（内置 LLM 档位已经踩过这条）。
+    """
+    return {
+        "providers": [
+            {
+                "id": key,
+                "label": spec.label,
+                "base_url": spec.default_base_url,
+                "model": spec.default_model,
+                "editable_base_url": spec.editable_base_url,
+                "key_hint": spec.key_hint,
+            }
+            for key, spec in online_asr.PROVIDERS.items()
+        ]
     }
 
 
@@ -2216,6 +2299,27 @@ def append_asr_notes(task: dict[str, Any], whisper_result: dict[str, Any]) -> No
         )
 
 
+def asr_display_name(request: "SummarizeRequest") -> str:
+    """进度与日志里怎么称呼这次转写：在线服务用它的名字，本机模型用档位名。"""
+    provider = (request.asr_config.provider or "").strip().lower()
+    if provider:
+        return online_asr.PROVIDERS[provider].label
+    return request.whisper_model
+
+
+def asr_source_label(request: "SummarizeRequest") -> str:
+    provider = (request.asr_config.provider or "").strip().lower()
+    if provider:
+        return f"online_{provider}"
+    return "paraformer" if request.whisper_model == "paraformer-zh" else "faster_whisper"
+
+
+def transcribe_start_message(request: "SummarizeRequest") -> str:
+    if online_asr.is_online_provider(request.asr_config.provider):
+        return f"正在把音频交给 {asr_display_name(request)} 并等待转写结果"
+    return f"正在加载 {request.whisper_model}（未缓存时可能下载模型）"
+
+
 async def run_queued_video_task(task_id: str, request: SummarizeRequest) -> None:
     task = tasks[task_id]
     task.update(status="queued", step_name="等待执行", progress=0)
@@ -2414,8 +2518,12 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
         retry_media_path: Path | None = None
         if transcript_result is None or bili_pages_to_transcribe:
             set_progress(task, 3, "准备音频", 25, "正在准备音频")
-            advice = base_model_advice(
-                request.whisper_model, float(info.get("duration") or 0)
+            advice = (
+                None
+                if online_asr.is_online_provider(request.asr_config.provider)
+                else base_model_advice(
+                    request.whisper_model, float(info.get("duration") or 0)
+                )
             )
             if advice:
                 task["model_advice"] = advice
@@ -2443,7 +2551,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                         4,
                         "语音转写",
                         38,
-                        f"正在转写分 P {page.page}（{request.whisper_model} 模型）",
+                        f"正在转写分 P {page.page}（{asr_display_name(request)}）",
                     )
                     whisper_result = await run_transcription(
                         media_path,
@@ -2452,8 +2560,9 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                         title,
                         task.get("_cancel_event"),
                         progress_callback=transcribe_progress_reporter(
-                            task, request.whisper_model, f"分 P {page.page} "
+                            task, asr_display_name(request), f"分 P {page.page} "
                         ),
+                        asr_config=request.asr_config,
                     )
                     raise_if_cancel_requested(task)
                     whisper_by_page[page.page] = whisper_result
@@ -2517,13 +2626,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 retry_media_path = media_path
                 raise_if_cancel_requested(task)
                 note_api_fallback()
-                set_progress(
-                    task,
-                    4,
-                    "语音转写",
-                    38,
-                    f"正在加载 {request.whisper_model}（未缓存时可能下载模型）",
-                )
+                set_progress(task, 4, "语音转写", 38, transcribe_start_message(request))
                 whisper_result = await run_transcription(
                     media_path,
                     request.whisper_model,
@@ -2531,18 +2634,15 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                     title,
                     task.get("_cancel_event"),
                     progress_callback=transcribe_progress_reporter(
-                        task, request.whisper_model
+                        task, asr_display_name(request)
                     ),
+                    asr_config=request.asr_config,
                 )
                 raise_if_cancel_requested(task)
                 transcript_result = {
                     "segments": whisper_result["segments"],
                     "language": whisper_result["language"],
-                    "source": (
-                        "paraformer"
-                        if request.whisper_model == "paraformer-zh"
-                        else "faster_whisper"
-                    ),
+                    "source": asr_source_label(request),
                 }
                 if not info.get("duration"):
                     info["duration"] = whisper_result["duration"]
@@ -2569,6 +2669,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
             task["logs"].append(f"转写内容异常：{suspicion}")
             can_fallback = (
                 retry_media_path is not None
+                and not online_asr.is_online_provider(request.asr_config.provider)
                 and request.whisper_model != "paraformer-zh"
                 and paraformer_transcriber.core_ready()
             )
@@ -2617,8 +2718,8 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
         await write_transcript_files(task_id, segments, transcript_result)
         if (
             transcript_result["source"] in {"faster_whisper", "paraformer"}
-            and quality["insufficient"]
-        ):
+            or str(transcript_result["source"]).startswith("online_")
+        ) and quality["insufficient"]:
             stage = "调用大模型" if request.output == "note" else "返回转录"
             raise RuntimeError(
                 f"可识别语音覆盖过低，已在{stage}前停止。源视频可能被静音、替换、"

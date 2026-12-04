@@ -108,29 +108,58 @@
                 <div><strong>优先读取字幕</strong><small>平台字幕可用时直接用于总结</small></div>
                 <span class="pipeline-arrow" aria-hidden="true">→</span>
                 <span class="pipeline-index fallback">2</span>
-                <div><strong>音频转写兜底</strong><small>无字幕时使用本地语音识别</small></div>
+                <div><strong>音频转写兜底</strong><small>无字幕时用本机模型或在线服务</small></div>
             </div>
             <label class="field">
-                <span>Whisper 模型</span>
-                <select id="whisperModel">
-                    <option value="tiny">tiny（最快）</option>
-                    <option value="base" selected>base（默认，下载较小）</option>
-                    <option value="small">small（中文更准确）</option>
-                    <option value="medium">medium（不推荐 · 中文不如下面两档）</option>
-                    <option value="large-v3">large-v3（不推荐 · 只有多语言视频才需要）</option>
-                    <option value="turbo">turbo（不推荐 · 中文有退化，只适合多语言提速）</option>
-                    <option value="belle-turbo-zh">belle-turbo-zh（中文推荐 · 精度最好）</option>
-                    <option value="paraformer-zh">paraformer-zh（中文推荐 · 最快最准，只支持中文）</option>
+                <span>转写方式</span>
+                <select id="asrProvider">
+                    <option value="" selected>本机模型（默认）</option>
                 </select>
             </label>
-            <div class="manual-model-row">
-                <button id="manualModelBtn" class="button ghost compact-button" type="button">手动导入模型</button>
-                <small>大模型下载慢或反复失败？点击【手动导入模型】按下载页保存文件并放入指定位置</small>
+            <div id="localAsrFields">
+                <label class="field">
+                    <span>Whisper 模型</span>
+                    <select id="whisperModel">
+                        <option value="tiny">tiny（最快）</option>
+                        <option value="base" selected>base（默认，下载较小）</option>
+                        <option value="small">small（中文更准确）</option>
+                        <option value="medium">medium（不推荐 · 中文不如下面两档）</option>
+                        <option value="large-v3">large-v3（不推荐 · 只有多语言视频才需要）</option>
+                        <option value="turbo">turbo（不推荐 · 中文有退化，只适合多语言提速）</option>
+                        <option value="belle-turbo-zh">belle-turbo-zh（中文推荐 · 精度最好）</option>
+                        <option value="paraformer-zh">paraformer-zh（中文推荐 · 最快最准，只支持中文）</option>
+                    </select>
+                </label>
+                <div class="manual-model-row">
+                    <button id="manualModelBtn" class="button ghost compact-button" type="button">手动导入模型</button>
+                    <small>大模型下载慢或反复失败？点击【手动导入模型】按下载页保存文件并放入指定位置</small>
+                </div>
+                <label class="check-field">
+                    <input type="checkbox" id="useGpu">
+                    <span>启用 NVIDIA GPU 加速</span>
+                </label>
             </div>
-            <label class="check-field">
-                <input type="checkbox" id="useGpu">
-                <span>启用 NVIDIA GPU 加速</span>
-            </label>
+            <div id="onlineAsrFields" hidden>
+                <label class="field">
+                    <span>接口地址</span>
+                    <input type="url" id="asrBaseUrl" placeholder="https://api.openai.com/v1">
+                </label>
+                <label class="field">
+                    <span>模型</span>
+                    <input type="text" id="asrModel" placeholder="whisper-1">
+                </label>
+                <label class="field">
+                    <span>API Key</span>
+                    <input type="password" id="asrApiKey" autocomplete="off" placeholder="粘贴后即可使用；留空则复用本机已保存的 Key">
+                    <span id="asrKeyState" class="key-chip" role="status" aria-live="polite"></span>
+                    <small id="asrKeyHint"></small>
+                </label>
+                <div class="llm-test-row">
+                    <button id="saveAsrKeyBtn" class="button ghost compact-button" type="button" disabled>保存到本机</button>
+                    <button id="clearAsrKeyBtn" class="button ghost compact-button" type="button" hidden>清除已存 Key</button>
+                </div>
+                <p class="section-note">音频会上传到该服务，本机不再需要下载模型；超过对方体积上限的长音频会自动切段后逐段提交。</p>
+            </div>
             <label class="check-field" id="includeScreenshotsField">
                 <input type="checkbox" id="includeScreenshots">
                 <span>附带定时截图（会额外下载低清视频）</span>
@@ -461,6 +490,6 @@
 </div>
 
 <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-<script src="script.js?v=20261204-1"></script>
+<script src="script.js?v=20261204-2"></script>
 </body>
 </html>

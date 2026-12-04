@@ -3424,3 +3424,123 @@ def test_previous_bili_pages_returns_latest_explicit_selection(
         encoding="utf-8",
     )
     assert main.previous_bili_pages("https://www.bilibili.com/video/BV1ab") is None
+
+
+# --------------------------------------------------------------------------
+# 在线转写（OpenAI 兼容 / DashScope / 腾讯云）
+# --------------------------------------------------------------------------
+
+
+def test_asr_providers_are_exposed_for_the_frontend() -> None:
+    """前端按这里渲染默认值，自己不自带一份——两份默认档就是下一次串味的种子。"""
+    client = TestClient(main.app)
+    providers = client.get("/api/asr-providers").json()["providers"]
+    assert [item["id"] for item in providers] == ["openai", "dashscope", "tencent"]
+    by_id = {item["id"]: item for item in providers}
+    assert by_id["openai"]["editable_base_url"] is True
+    assert by_id["dashscope"]["editable_base_url"] is False
+    assert by_id["tencent"]["key_hint"].startswith("填 SecretId")
+    assert all(item["base_url"].startswith("https://") for item in providers)
+
+
+def test_unknown_online_asr_provider_is_rejected() -> None:
+    client = TestClient(main.app)
+    response = client.post(
+        "/api/summarize",
+        json={
+            "video_url": "https://www.bilibili.com/video/BV1xx411c7mD",
+            "asr_config": {"provider": "not-a-service"},
+            "llm_config": {},
+        },
+    )
+    assert response.status_code == 422
+    assert "在线转写" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_run_transcription_routes_online_config_to_the_cloud(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """选了在线服务就不能再走进本机模型那条路（更不能进工人子进程）。"""
+    seen: dict[str, object] = {}
+
+    async def fake_online(media_path, asr_config, cancel_event, progress_callback=None):
+        seen["provider"] = asr_config.provider
+        return {"segments": [], "language": "zh", "device": "云端"}
+
+    async def fail_local(*args, **kwargs):
+        raise AssertionError("在线转写不该走本机引擎")
+
+    monkeypatch.setattr(main, "run_online_transcription", fake_online)
+    monkeypatch.setattr(main, "run_transcription_local", fail_local)
+
+    await main.run_transcription(
+        tmp_path / "audio.m4a",
+        "base",
+        False,
+        None,
+        None,
+        asr_config=main.AsrConfig(provider="openai"),
+    )
+    assert seen["provider"] == "openai"
+
+
+@pytest.mark.asyncio
+async def test_online_transcription_prefers_the_key_from_the_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    async def fake_transcribe(media_path, **kwargs):
+        seen.update(kwargs)
+        return {"segments": []}
+
+    monkeypatch.setattr(main.online_asr, "transcribe", fake_transcribe)
+    await main.run_online_transcription(
+        tmp_path / "audio.m4a",
+        main.AsrConfig(provider="openai", base_url="https://api.example.com/v1", api_key="sk-inline"),
+        None,
+    )
+    assert seen["api_key"] == "sk-inline"
+    assert seen["base_url"] == "https://api.example.com/v1"
+
+
+@pytest.mark.asyncio
+async def test_online_transcription_falls_back_to_the_stored_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    async def fake_transcribe(media_path, **kwargs):
+        seen.update(kwargs)
+        return {"segments": []}
+
+    monkeypatch.setattr(main.online_asr, "transcribe", fake_transcribe)
+    monkeypatch.setattr(
+        main.config_store,
+        "resolve_stored_key",
+        lambda **kwargs: {"api_key": "sk-stored", "reason": ""},
+    )
+    await main.run_online_transcription(
+        tmp_path / "audio.m4a",
+        main.AsrConfig(provider="dashscope"),
+        None,
+    )
+    assert seen["api_key"] == "sk-stored"
+    assert seen["base_url"] == "https://dashscope.aliyuncs.com"
+
+
+@pytest.mark.asyncio
+async def test_online_transcription_says_so_when_no_key_is_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        main.config_store,
+        "resolve_stored_key",
+        lambda **kwargs: {"api_key": "", "reason": "no_saved_key"},
+    )
+    with pytest.raises(RuntimeError) as error:
+        await main.run_online_transcription(
+            tmp_path / "audio.m4a", main.AsrConfig(provider="openai"), None
+        )
+    assert "API Key" in str(error.value)

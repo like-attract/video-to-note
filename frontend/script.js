@@ -148,6 +148,10 @@ let elapsedSyncedAt = 0;
 let prefs = defaultPrefs();
 let persistTimer = null;
 let persistJob = null;
+// 在线转写：服务清单来自 /api/asr-providers，前端不自带一份默认值
+let asrProviders = [];
+let asrKeyMatch = null;
+let asrKeyStorage = null;
 
 document.addEventListener('DOMContentLoaded', () => {
     window.__videoToNoReady = false;
@@ -159,6 +163,7 @@ document.addEventListener('DOMContentLoaded', () => {
     safeStep(toggleSourceType, '初始化来源切换');
     safeStep(applyServiceState, '显示本机服务地址');
     safeStep(applyMcpAccess, '初始化 MCP 接入信息');
+    loadAsrProviders();
     loadAppVersion();
     refreshBiliSavedState();
     loadRecentTasks(true);
@@ -366,6 +371,22 @@ function bindEvents() {
     });
     initThemeControl();
     initSidebarToggle();
+    bindListener('asrProvider', 'change', () => {
+        // 下拉的值此刻已经是新服务了，而输入框里还是旧服务的地址：
+        // 先按旧档案落盘，再切过去，否则旧地址会被写进新服务的档案。
+        persistAsrForm(prefs.asr.provider);
+        prefs.asr.provider = currentAsrProvider();
+        applyAsrProvider();
+        persistPrefs();
+    });
+    ['asrBaseUrl', 'asrModel'].forEach((id) => {
+        bindListener(id, 'input', () => schedulePersist(persistAsrForm));
+    });
+    // 地址定下来（失焦/回车）才去问本机存没存 Key，别每敲一个字符打一次请求
+    bindListener('asrBaseUrl', 'change', refreshAsrKeyStatus);
+    bindListener('asrApiKey', 'input', updateAsrKeyControls);
+    bindListener('saveAsrKeyBtn', 'click', saveAsrKey);
+    bindListener('clearAsrKeyBtn', 'click', clearSavedAsrKey);
     window.addEventListener('beforeunload', () => {
         stopPolling();
         stopElapsedTimer();
@@ -642,6 +663,7 @@ function defaultPrefs() {
             output_mode: 'note'
         },
         ui: { theme: 'system', mcp_hint_seen: false, sidebar_collapsed: false },
+        asr: { provider: '', by_provider: {} },
         update: { ignored_version: '' }
     };
 }
@@ -822,6 +844,16 @@ function mergePrefs(stored) {
     if (stored.ui && typeof stored.ui.theme === 'string') next.ui.theme = stored.ui.theme;
     if (stored.ui && stored.ui.mcp_hint_seen === true) next.ui.mcp_hint_seen = true;
     if (stored.ui && stored.ui.sidebar_collapsed === true) next.ui.sidebar_collapsed = true;
+    if (stored.asr && typeof stored.asr === 'object') {
+        if (typeof stored.asr.provider === 'string') next.asr.provider = stored.asr.provider;
+        Object.entries(stored.asr.by_provider || {}).forEach(([id, record]) => {
+            if (!record || typeof record !== 'object') return;
+            next.asr.by_provider[id] = {
+                base_url: String(record.base_url || ''),
+                model: String(record.model || '')
+            };
+        });
+    }
     return next;
 }
 
@@ -961,6 +993,174 @@ function initSidebarToggle() {
         applySidebarCollapsed();
     });
     applySidebarCollapsed();
+}
+
+function currentAsrProvider() {
+    return byId('asrProvider')?.value || '';
+}
+
+function asrSpec(provider) {
+    return asrProviders.find((item) => item.id === provider) || null;
+}
+
+// 每个在线服务各自记住地址与模型：换服务不该把上一家的地址带过去。
+function asrRecord(provider) {
+    if (!prefs.asr.by_provider[provider]) {
+        prefs.asr.by_provider[provider] = { base_url: '', model: '' };
+    }
+    return prefs.asr.by_provider[provider];
+}
+
+async function loadAsrProviders() {
+    try {
+        const response = await fetchWithTimeout(
+            `${API_BASE}/asr-providers`, { cache: 'no-store' }, 8000
+        );
+        const data = await readResponse(response, '读取在线转写服务失败');
+        asrProviders = Array.isArray(data.providers) ? data.providers : [];
+    } catch (error) {
+        // 拿不到清单就只留本机模型：在线转写是可选能力，不该让整页失活
+        asrProviders = [];
+    }
+    renderAsrProviderOptions();
+    applyAsrProvider();
+}
+
+function renderAsrProviderOptions() {
+    const select = byId('asrProvider');
+    if (!select) return;
+    select.replaceChildren(new Option('本机模型（默认）', ''));
+    asrProviders.forEach((item) => select.add(new Option(`在线 · ${item.label}`, item.id)));
+    const wanted = prefs.asr.provider;
+    select.value = asrProviders.some((item) => item.id === wanted) ? wanted : '';
+}
+
+function applyAsrProvider() {
+    const provider = currentAsrProvider();
+    const online = Boolean(provider);
+    const localFields = byId('localAsrFields');
+    const onlineFields = byId('onlineAsrFields');
+    if (!localFields || !onlineFields) return;
+    localFields.hidden = online;
+    onlineFields.hidden = !online;
+    if (!online) return;
+    const spec = asrSpec(provider);
+    if (!spec) return;
+    const record = asrRecord(provider);
+    const baseUrl = byId('asrBaseUrl');
+    baseUrl.value = record.base_url || spec.base_url;
+    baseUrl.disabled = !spec.editable_base_url;
+    byId('asrModel').value = record.model || spec.model;
+    byId('asrKeyHint').textContent =
+        `${spec.key_hint}；「保存到本机」只写进本机加密档案，不会进浏览器存储。`;
+    refreshAsrKeyStatus();
+}
+
+function persistAsrForm(provider = currentAsrProvider()) {
+    if (!provider) return;
+    const record = asrRecord(provider);
+    record.base_url = byId('asrBaseUrl').value.trim();
+    record.model = byId('asrModel').value.trim();
+}
+
+function currentAsrBaseUrl() {
+    const provider = currentAsrProvider();
+    if (!provider) return '';
+    const spec = asrSpec(provider);
+    return byId('asrBaseUrl').value.trim() || (spec ? spec.base_url : '');
+}
+
+async function refreshAsrKeyStatus() {
+    const baseUrl = currentAsrBaseUrl();
+    if (!baseUrl) return;
+    const params = new URLSearchParams({ base_url: baseUrl });
+    try {
+        const response = await fetchWithTimeout(
+            `${API_BASE}/llm-keys?${params.toString()}`, { cache: 'no-store' }, 8000
+        );
+        const data = await readResponse(response, '读取本机 Key 状态失败');
+        asrKeyMatch = data.match || null;
+        asrKeyStorage = data.storage || null;
+    } catch (error) {
+        asrKeyMatch = null;
+        asrKeyStorage = null;
+    }
+    updateAsrKeyControls();
+}
+
+function updateAsrKeyControls() {
+    const chip = byId('asrKeyState');
+    if (!chip) return;
+    const typed = byId('asrApiKey').value.trim();
+    let text;
+    let state = 'muted';
+    if (typed) {
+        text = '已填入 Key，未保存则只在本次页面会话内有效';
+        state = 'warn';
+    } else if (asrKeyMatch && asrKeyMatch.key_state === 'undecryptable') {
+        text = '本机已存的 Key 无法解密（可能来自其他机器或其他 Windows 账户），请重填后保存';
+        state = 'error';
+    } else if (asrKeyMatch && asrKeyMatch.saved && asrKeyMatch.key_state === 'saved') {
+        text = `本机已保存 ${asrKeyMatch.api_key_masked || ''}`;
+        state = 'ok';
+    } else if (asrKeyStorage) {
+        text = '该接口未保存 Key';
+    } else {
+        text = '未连接本机服务，暂不确定是否已保存 Key';
+    }
+    chip.textContent = text;
+    chip.className = `key-chip ${state}`;
+    byId('saveAsrKeyBtn').disabled = !typed;
+    byId('clearAsrKeyBtn').hidden = !(asrKeyMatch && asrKeyMatch.saved);
+}
+
+async function saveAsrKey() {
+    const typed = byId('asrApiKey').value.trim();
+    const baseUrl = currentAsrBaseUrl();
+    if (!typed || !baseUrl) return;
+    const button = byId('saveAsrKeyBtn');
+    button.disabled = true;
+    try {
+        const response = await fetchWithTimeout(
+            `${API_BASE}/llm-keys`,
+            {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    provider: 'asr',
+                    base_url: baseUrl,
+                    label: asrSpec(currentAsrProvider())?.label || baseUrl,
+                    api_key: typed
+                })
+            },
+            15000
+        );
+        await readResponse(response, '保存失败');
+        byId('asrApiKey').value = '';
+        showToast('在线转写的 Key 已加密保存到本机', 'success');
+    } catch (error) {
+        showToast(`保存失败：${error.message}`, 'error');
+    }
+    await refreshAsrKeyStatus();
+}
+
+async function clearSavedAsrKey() {
+    const baseUrl = currentAsrBaseUrl();
+    if (!baseUrl) return;
+    if (!window.confirm(`将从本机删除接口地址 ${baseUrl} 的 API Key，删除后需重新填写。确定吗？`)) {
+        return;
+    }
+    const params = new URLSearchParams({ base_url: baseUrl });
+    try {
+        const response = await fetchWithTimeout(
+            `${API_BASE}/llm-keys?${params.toString()}`, { method: 'DELETE' }, 10000
+        );
+        await readResponse(response, '清除失败');
+        showToast('已从本机清除该接口的 Key', 'success');
+    } catch (error) {
+        showToast(`清除失败：${error.message}`, 'error');
+    }
+    await refreshAsrKeyStatus();
 }
 
 function applySidebarCollapsed() {
@@ -2396,7 +2596,11 @@ async function startSummary(options = {}) {
     // 以下情况跳过：有可复用的转录且这次不从头跑（不用 Whisper）、明显走平台字幕的提交
     // （B 站已填凭据、抖音已验证）。没有 resumeTaskId 时哪怕模式选了“复用”也会走转写，
     // 所以不能只按 forceRestart 判断。
-    if ((!resumeTaskId || forceRestart) && !taskWillLikelyUseSubtitles(request)) {
+    if (
+        (!resumeTaskId || forceRestart)
+        && !taskWillLikelyUseSubtitles(request)
+        && !currentAsrProvider()
+    ) {
         let whisperOption = byId('whisperModel').selectedOptions[0];
         if (whisperOption && !whisperOption.dataset.status) {
             // 页面刚打开时状态还没回来：先刷新一次，别让“没查到状态”变成静默下载
@@ -2561,6 +2765,17 @@ function buildSummarizeConfig(
         use_gpu: byId('useGpu').checked,
         processing_mode: forceRestart ? 'restart' : 'reuse'
     };
+    const asrProvider = currentAsrProvider();
+    if (asrProvider) {
+        const typedAsrKey = byId('asrApiKey').value.trim();
+        config.asr_config = {
+            provider: asrProvider,
+            base_url: currentAsrBaseUrl(),
+            model: byId('asrModel').value.trim()
+        };
+        // Key 只在这次请求里出现，不进浏览器存储；留空则由后端取本机加密存的那份
+        if (typedAsrKey) config.asr_config.api_key = typedAsrKey;
+    }
     // 分 P 面板可见时显式下发勾选页码（全选也下发：显式指定优先于 URL ?p=N 规则）
     if (videoUrl && biliPagesPanelVisible()) {
         const pages = checkedBiliPages();
