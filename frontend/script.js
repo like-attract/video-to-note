@@ -987,12 +987,34 @@ function initThemeControl() {
 }
 
 function initSidebarToggle() {
-    bindListener('sidebarToggleBtn', 'click', () => {
+    const toggle = () => {
         prefs.ui.sidebar_collapsed = prefs.ui.sidebar_collapsed !== true;
         persistPrefs();
         applySidebarCollapsed();
-    });
+    };
+    bindListener('sidebarToggleBtn', 'click', toggle);
+    bindListener('sidebarRailToggle', 'click', toggle);
+    bindListener('railNewTaskBtn', 'click', focusNewTask);
+    bindListener('railRecentBtn', 'click', focusRecentTasks);
     applySidebarCollapsed();
+}
+
+// 收起后导轨上只剩两件还常用的事：开一个新任务、回看最近任务
+function focusNewTask() {
+    const panel = document.querySelector('.source-panel');
+    if (panel) panel.scrollIntoView({ block: 'start' });
+    const field = byId('urlField');
+    const input = byId('videoUrl');
+    if (input && field && !field.hidden) input.focus();
+}
+
+function focusRecentTasks() {
+    const panel = byId('recentTasksPanel');
+    if (!panel || panel.hidden) {
+        showToast('还没有最近任务', 'info');
+        return;
+    }
+    panel.scrollIntoView({ block: 'start' });
 }
 
 function currentAsrProvider() {
@@ -1165,12 +1187,15 @@ async function clearSavedAsrKey() {
 
 function applySidebarCollapsed() {
     const shell = document.querySelector('.app-shell');
-    const button = byId('sidebarToggleBtn');
-    if (!shell || !button) return;
+    if (!shell) return;
     const collapsed = prefs.ui.sidebar_collapsed === true;
     shell.classList.toggle('sidebar-collapsed', collapsed);
-    button.setAttribute('aria-expanded', String(!collapsed));
-    button.title = collapsed ? '展开配置栏' : '收起配置栏';
+    ['sidebarToggleBtn', 'sidebarRailToggle'].forEach((id) => {
+        const button = byId(id);
+        if (!button) return;
+        button.setAttribute('aria-expanded', String(!collapsed));
+        button.title = collapsed ? '展开配置栏' : '收起配置栏';
+    });
 }
 
 function applyTheme(theme) {
