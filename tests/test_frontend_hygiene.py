@@ -165,7 +165,8 @@ def test_every_bound_element_id_exists_in_the_page() -> None:
 
 def test_sidebar_collapse_is_wired_and_remembered() -> None:
     """配置栏要能收起，而且收起这个选择要记住——用户反馈配完之后它一直占着笔记的宽度。"""
-    assert 'id="sidebarToggleBtn"' in PAGE, "缺少收起/展开配置栏的按钮"
+    for element_id in ("sidebarToggleBtn", "sidebarExpandBtn"):
+        assert f'id="{element_id}"' in PAGE, f"缺少 {element_id}（收起与展开各要一个入口）"
     body = SCRIPT.split("function applySidebarCollapsed(", 1)[1].split("\n}\n", 1)[0]
     assert "sidebar-collapsed" in body, "点了按钮却没切换收起状态"
     assert "sidebar_collapsed" in SCRIPT, "收起状态没进偏好，重开页面又弹回来"

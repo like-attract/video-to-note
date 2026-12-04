@@ -157,49 +157,35 @@ button, select { cursor: pointer; }
 .sidebar-toggle:hover { border-color: var(--border); background: var(--surface-raised); color: var(--text); }
 .sidebar-toggle svg { transition: transform 0.15s ease; }
 
-/* 配置用完之后就不再占右侧笔记的宽度：收成一条图标导轨 */
-.sidebar-rail { display: none; }
-
-.rail-button {
-    width: 36px;
-    height: 36px;
-    display: grid;
+/* 配置用完之后就不再占右侧笔记的宽度：侧栏整个收走，只在左上角留一个把手 */
+.floating-handle {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    z-index: 20;
+    width: 34px;
+    height: 34px;
+    display: none;
     place-items: center;
-    border: 0;
+    border: 1px solid var(--border);
     border-radius: 10px;
-    background: transparent;
+    background: var(--surface);
     color: var(--text-muted);
-    transition: background 0.15s ease, color 0.15s ease;
+    opacity: 0.55;
+    transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
-.rail-button:hover { background: var(--surface-raised); color: var(--text); }
+.floating-handle:hover { opacity: 1; background: var(--surface-raised); color: var(--text); }
 
-.app-shell.sidebar-collapsed { grid-template-columns: 56px minmax(0, 1fr); }
-.app-shell.sidebar-collapsed .sidebar {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 18px 0;
-    overflow: hidden;
+.app-shell.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+.app-shell.sidebar-collapsed .sidebar { display: none; }
+.app-shell.sidebar-collapsed .floating-handle { display: grid; }
+/* 窄屏堆叠时侧栏本来就在上面，收起后要给把手让出位置，别压住标题 */
+@media (max-width: 900px) {
+    .app-shell.sidebar-collapsed .workspace { padding-left: 58px; }
 }
-.app-shell.sidebar-collapsed .sidebar > :not(.brand):not(.sidebar-rail) { display: none; }
-.app-shell.sidebar-collapsed .brand {
-    flex: none;
-    flex-direction: column;
-    gap: 0;
-    padding: 0;
-    border-bottom: 0;
+@media (max-width: 680px) {
+    .app-shell.sidebar-collapsed .workspace { padding-left: 58px; }
 }
-.app-shell.sidebar-collapsed .brand-text,
-.app-shell.sidebar-collapsed .sidebar-toggle { display: none; }
-.app-shell.sidebar-collapsed .sidebar-rail {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    align-items: center;
-    gap: 6px;
-    margin-top: 16px;
-}
-.app-shell.sidebar-collapsed .rail-expand { margin-top: auto; }
 
 /* 品牌区下方常驻的「服务在跑 + 可以接 agent」芯片：只做可发现性，点开才展开细节 */
 .mcp-chip {

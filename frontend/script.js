@@ -993,28 +993,8 @@ function initSidebarToggle() {
         applySidebarCollapsed();
     };
     bindListener('sidebarToggleBtn', 'click', toggle);
-    bindListener('sidebarRailToggle', 'click', toggle);
-    bindListener('railNewTaskBtn', 'click', focusNewTask);
-    bindListener('railRecentBtn', 'click', focusRecentTasks);
+    bindListener('sidebarExpandBtn', 'click', toggle);
     applySidebarCollapsed();
-}
-
-// 收起后导轨上只剩两件还常用的事：开一个新任务、回看最近任务
-function focusNewTask() {
-    const panel = document.querySelector('.source-panel');
-    if (panel) panel.scrollIntoView({ block: 'start' });
-    const field = byId('urlField');
-    const input = byId('videoUrl');
-    if (input && field && !field.hidden) input.focus();
-}
-
-function focusRecentTasks() {
-    const panel = byId('recentTasksPanel');
-    if (!panel || panel.hidden) {
-        showToast('还没有最近任务', 'info');
-        return;
-    }
-    panel.scrollIntoView({ block: 'start' });
 }
 
 function currentAsrProvider() {
@@ -1190,7 +1170,7 @@ function applySidebarCollapsed() {
     if (!shell) return;
     const collapsed = prefs.ui.sidebar_collapsed === true;
     shell.classList.toggle('sidebar-collapsed', collapsed);
-    ['sidebarToggleBtn', 'sidebarRailToggle'].forEach((id) => {
+    ['sidebarToggleBtn', 'sidebarExpandBtn'].forEach((id) => {
         const button = byId(id);
         if (!button) return;
         button.setAttribute('aria-expanded', String(!collapsed));
