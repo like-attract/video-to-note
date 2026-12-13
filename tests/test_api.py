@@ -687,7 +687,7 @@ async def test_subtitle_import_skips_download_and_transcription(
     assert submit.status_code == 200
     request = captured[0]
     # 没有媒体可抽帧：勾选状态在提交处就被否掉，不留到第 5 步再报"没有视频"
-    assert request.include_screenshots is False
+    assert request.screenshot_mode == "off"
     assert main.tasks[upload_task_id]["subtitle_import"] is True
 
     async def never_called(*args, **kwargs):
@@ -969,6 +969,52 @@ def test_download_word_document_embeds_note_and_images(
     main.tasks.pop(task_id, None)
 
 
+def test_download_word_document_can_include_toc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """公文导出带目录：目录域 + updateFields，打开 Word 点"更新域"即可生成。"""
+    task_id = "toc-task"
+    task_dir = tmp_path / task_id
+    task_dir.mkdir(parents=True)
+    (task_dir / "notes.md").write_text(
+        "# 通知\n\n正文。\n\n## 小节一\n\n小节内容。\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    main.tasks[task_id] = main.new_task()
+    main.tasks[task_id].update(status="completed", result={"title": "通知"})
+
+    response = TestClient(main.app).get(
+        f"/api/download/{task_id}?format=docx&style=gongwen&toc=1"
+    )
+
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        document_xml = archive.read("word/document.xml").decode("utf-8")
+        settings = archive.read("word/settings.xml").decode("utf-8")
+    assert "fldChar" in document_xml and "TOC" in document_xml
+    assert "PAGEREF" in document_xml  # 目录每条带页码域
+    assert "w:updateFields" in settings
+    main.tasks.pop(task_id, None)
+
+
+def test_fonts_check_reports_missing_fonts_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import font_check
+
+    monkeypatch.setattr(font_check, "installed_fonts", lambda: {"宋体", "仿宋"})
+    response = TestClient(main.app).get("/api/fonts/check")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["known"] is True
+    gongwen = payload["styles"]["gongwen"]
+    assert "仿宋_GB2312" in gongwen["missing"]
+    assert gongwen["body"]["using"] == "仿宋"
+    note = payload["styles"]["note"]
+    assert note["body"]["using"] in {"微软雅黑", "Microsoft YaHei", "宋体", "SimSun"}
+
+
 def test_base_model_advice_only_for_long_base_videos() -> None:
     assert main.base_model_advice("base", main.BASE_MODEL_ADVICE_SECONDS - 1) is None
     advice = main.base_model_advice("base", main.BASE_MODEL_ADVICE_SECONDS)
@@ -1199,7 +1245,9 @@ async def test_pipeline_writes_frame_refs_that_exist_on_disk(
     async def fake_preview(*args, **kwargs):
         return tmp_path / task_id / "preview.mp4"
 
-    async def fake_extract_frames(video_path, target_task_id, interval, should_abort=None):
+    async def fake_extract_frames(
+        video_path, target_task_id, interval, should_abort=None, quality="readable"
+    ):
         frames_dir = tmp_path / target_task_id / "frames"
         frames_dir.mkdir(exist_ok=True)
         paths = []
@@ -1216,6 +1264,20 @@ async def test_pipeline_writes_frame_refs_that_exist_on_disk(
 
         download_preview_video = fake_preview
         extract_frames = staticmethod(fake_extract_frames)
+
+        async def media_duration(self, path):
+            return 30.0
+
+        @staticmethod
+        def media_dimensions(path):
+            return (810, 480)
+
+        @staticmethod
+        def bili_login_state(cookie):
+            return (True, "")
+
+        async def timeline_signature(self, path):
+            return None
 
     class FakeSummarizer:
         def __init__(self, **kwargs):
@@ -1242,13 +1304,99 @@ async def test_pipeline_writes_frame_refs_that_exist_on_disk(
     await main.process_video_task(task_id, request)
 
     task = main.tasks[task_id]
-    assert task["status"] == "completed"
+    assert task["status"] == "completed", (task.get("error"), task.get("logs", [])[-4:])
     assert task["result"]["screenshot_count"] == 2
     note = (tmp_path / task_id / "notes.md").read_text(encoding="utf-8")
     assert "./frames/frame_0000_0s.jpg" in note
     assert "./images/" not in note
     archived = Path(task["result"]["archived_path"]).read_text(encoding="utf-8")
     assert f"../{task_id}/frames/frame_0001_30s.jpg" in archived
+
+
+@pytest.mark.asyncio
+async def test_pipeline_locate_mode_auto_downloads_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """定位档生成后在后台自动下载所选清晰度的素材源，面板直接进入下载进度。"""
+    task_id = "locate-task"
+    old_task_id = "old-locate-task"
+    (tmp_path / task_id).mkdir()
+    (tmp_path / old_task_id).mkdir()
+    (tmp_path / old_task_id / "transcript.json").write_text(
+        '{"language":"zh","source":"faster_whisper","segments":'
+        '[{"start":0,"end":12,"text":"定位档生成时自动下载素材"}]}',
+        encoding="utf-8",
+    )
+    downloaded: list[str] = []
+
+    async def fake_preview(url, target_task_id, cookie=None, **kwargs):
+        downloaded.append(str(url))
+        return tmp_path / target_task_id / "preview.mp4"
+
+    class FakeProcessor:
+        @staticmethod
+        def detect_source(*args, **kwargs):
+            return main.VideoSource.BILIBILI
+
+        async def download_preview_video(self, url, target_task_id, cookie=None, **kwargs):
+            downloaded.append(str(url))
+            return tmp_path / target_task_id / "preview.mp4"
+
+        async def media_duration(self, path):
+            return 30.0
+
+        @staticmethod
+        def media_dimensions(path):
+            return (810, 480)
+
+        @staticmethod
+        def bili_login_state(cookie):
+            return (True, "")
+
+        async def timeline_signature(self, path):
+            return None
+
+        @staticmethod
+        def signatures_match(a, b):
+            return None
+
+    class FakeSummarizer:
+        def __init__(self, **kwargs):
+            pass
+
+        def describe_effort(self, reasoning_effort: str, style: str) -> str:
+            return reasoning_effort
+
+        async def generate_summary(self, *args, **kwargs):
+            return "# 定位档笔记"
+
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(main, "video_processor", FakeProcessor())
+    monkeypatch.setattr(main, "LLMSummarizer", FakeSummarizer)
+    main.tasks[task_id] = main.new_task()
+    main.tasks[task_id]["resume_task_id"] = old_task_id
+    request = main.SummarizeRequest(
+        video_url="https://www.bilibili.com/video/BV1locate",
+        include_screenshots=True,
+        screenshot_mode="locate",
+        llm_config=main.LLMConfig(model_type="glm", api_key="test-key"),
+    )
+
+    await main.process_video_task(task_id, request)
+
+    task = main.tasks[task_id]
+    assert task["status"] == "completed", (task.get("error"), task.get("logs", [])[-4:])
+    # 自动下载是后台任务：让出事件循环直到它跑完
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        if main.read_shot_state(task_id)["source"].get("ready"):
+            break
+    assert downloaded == ["https://www.bilibili.com/video/BV1locate"]
+    state = main.read_shot_state(task_id)
+    assert state["source"]["downloaded"] is True
+    assert state["source"]["ready"] is True
+    assert state["source"]["url"] == "https://www.bilibili.com/video/BV1locate"
+    assert state["quality"] == "readable"
 
 
 @pytest.mark.asyncio
@@ -3424,3 +3572,5 @@ def test_previous_bili_pages_returns_latest_explicit_selection(
         encoding="utf-8",
     )
     assert main.previous_bili_pages("https://www.bilibili.com/video/BV1ab") is None
+
+

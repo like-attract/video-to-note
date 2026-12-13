@@ -18,6 +18,8 @@ workspace/
 # 打包产物
 /build/
 /dist/
+/build_onedir/
+/dist_onedir/
 *.spec
 Thumbs.db
 .DS_Store
@@ -48,3 +50,7 @@ Thumbs.db
 /sopath.txt
 # ZCode 的索引排除清单（本机工具配置，勿提交）
 /.zcodeignore
+
+runtime/
+
+tmp_pt/

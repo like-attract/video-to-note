@@ -848,3 +848,192 @@ input[type="checkbox"] {
     line-height: 1.6;
     white-space: pre-wrap;
 }
+
+/* 截图素材源面板（P2）：状态 + 清晰度 + 更换源 */
+.shot-panel {
+    margin: 12px 0 16px;
+    padding: 12px 14px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.03);
+}
+.shot-panel-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.shot-panel-row + .shot-panel-row {
+    margin-top: 10px;
+}
+.shot-panel-title {
+    font-weight: 600;
+    font-size: 0.92rem;
+}
+.shot-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    background: rgba(100, 116, 139, 0.15);
+    color: #475569;
+}
+.shot-badge[data-state="ready"] {
+    background: rgba(22, 163, 74, 0.14);
+    color: #15803d;
+}
+.shot-badge[data-state="busy"] {
+    background: rgba(37, 99, 235, 0.14);
+    color: #1d4ed8;
+}
+.shot-badge[data-state="error"] {
+    background: rgba(220, 38, 38, 0.12);
+    color: #b91c1c;
+}
+.shot-detail {
+    font-size: 0.82rem;
+    color: #64748b;
+    word-break: break-all;
+}
+.shot-warning {
+    margin: -2px 0 6px;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    color: #b45309;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+.shot-panel-controls {
+    gap: 8px;
+}
+.shot-quality-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.84rem;
+    color: #475569;
+}
+.shot-quality-label select {
+    font-size: 0.84rem;
+    padding: 4px 6px;
+}
+.shot-quality-label select:disabled {
+    opacity: 0.6;
+}
+.shot-hint {
+    margin: 10px 0 0;
+    font-size: 0.8rem;
+    color: #64748b;
+    line-height: 1.6;
+}
+
+/* ---------------- P3 点行截图 ---------------- */
+.note-block,
+.note-block-item {
+    position: relative;
+}
+.note-block-controls {
+    position: absolute;
+    right: 0;
+    top: 0;
+    display: none;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.96);
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+    z-index: 6;
+    white-space: nowrap;
+}
+.note-block:hover > .note-block-controls,
+.note-block-item:hover > .note-block-controls {
+    display: inline-flex;
+}
+.note-shot-btn {
+    border: none;
+    background: #f1f5f9;
+    color: #334155;
+    font-size: 12px;
+    line-height: 1;
+    padding: 4px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+}
+.note-shot-btn:hover {
+    background: #e2e8f0;
+}
+.note-shot-time {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    color: #475569;
+    min-width: 52px;
+    text-align: center;
+}
+.note-shot-hint {
+    font-size: 12px;
+    color: #94a3b8;
+}
+.note-block-list > ul,
+.note-block-list > ol {
+    margin-top: 0;
+}
+
+/* ---------------- 最近任务清理 ---------------- */
+.recent-cleanup-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-muted);
+}
+.recent-cleanup-bar[hidden] { display: none; }
+.recent-cleanup-all { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.recent-cleanup-count { margin-left: auto; }
+.recent-task-row.selected { background: var(--red-soft, rgba(220, 38, 38, 0.06)); }
+.recent-task-checkbox {
+    width: 18px;
+    height: 18px;
+    margin: 0 10px 0 2px;
+    align-self: center;
+    cursor: pointer;
+    accent-color: var(--red, #dc2626);
+}
+.note-shot-filename {
+    max-width: 260px;
+    overflow: hidden;
+    font-size: 11px;
+    color: #94a3b8;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.toc-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.85rem;
+    color: #475467;
+    white-space: nowrap;
+    user-select: none;
+}
+
+.toc-toggle input {
+    accent-color: #1d4ed8;
+}
+
+.font-warning {
+    margin: 10px 0 2px;
+    padding: 8px 12px;
+    font-size: 0.82rem;
+    line-height: 1.6;
+    color: #b45309;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 8px;
+}

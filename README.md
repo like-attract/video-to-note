@@ -1,7 +1,7 @@
 <p align="center">
   <img src="sources/icon.png" width="96" alt="VideoToNo 图标">
 </p>
-<h1 align="center">VideoToNo v1.4.8</h1>
+<h1 align="center">VideoToNo v1.5.0</h1>
 
 <p align="center"><em>把视频变成可回看的 Markdown 笔记</em></p>
 
@@ -17,15 +17,18 @@ VideoToNo 把「视频 → 结构化笔记」这条链路做成了一个**本地
 
 > 🤖 **Agent Skill 已上线**：把仓库里的 `skills/video-to-note/` 目录复制到 agent 的技能目录（WorkBuddy 是 `C:/Users/用户名/.workbuddy-ai/skills/`，Claude Code / pi 见各自约定），即可一句话生成视频笔记。**Skill 只是遥控器，本机要先有 VideoToNo**（便携版 exe 即可，不用先打开）。WorkBuddy 还能直接接本机 MCP，两条路的装法见下方「MCP / AI 客户端」与「Agent Skill」。详见 `skills/video-to-note/SKILL.md`。
 
-## 🆕 What's New（v1.4.7 → v1.4.8）
+## 🆕 What's New（v1.4.8 → v1.5.0）
 
-- **转写更稳，也有进度了**：`paraformer-zh` 第一段识别完就显示已处理到哪、百分比多少，之后每 30 秒更新；Belle 长音频后半段重复乱码的问题也修了，检测到连续乱码会在生成笔记前拦下并自动改用 paraformer。
-- **长视频用 base，会主动提醒换更合适的模型**：20 分钟以上会建议 `paraformer-zh` 或 `belle-turbo-zh`；点「改用」会先停掉 base 任务，模型已缓存就直接重跑，未缓存就打开导入/下载弹窗，装好自动继续。
-- **笔记更完整，也更不容易被截断**：详细笔记的结尾补写会从正文实际停下的位置继续；长笔记还提高了输出额度，减少生成中途被额度截断。
-- 其他一些细节与小问题修复。
+- **截图三档可选**：新建任务时选「不启用 / 定位截图 / 定时截图」。定位档点正文哪一行就截哪一行的画面；定时档按固定间隔（默认 30 秒）批量截图并附在笔记末尾。素材源支持 B 站地址、本地上传、复用已下载文件三种，换源或换清晰度会提示并重建预览。
+- **截图素材独立管理**：笔记下方的「截图素材源」面板可重新下载、本地上传、「打开文件夹」、清理旧预览；下载卡住可以暂停；成品里每张图都能「替换」或「删除」，也可以手动贴图。
+- **转写源可追踪**：每篇笔记的 UP 主信息行标注「转写源：AI 字幕 / 平台字幕 / 本机语音识别 / 手动导入」，导出 Word 也带着，方便回查。
+- **公文样式 Word**：导出菜单新增「Word 文档（公文样式）」，按 GB/T 9704 版式排——标题二号小标宋，「一、」「（一）」「1.」「（1）」四级序号，正文三号仿宋、每段首行缩进 2 字符、行距 28 磅，可选自动生成目录（可点击跳转、打开时提示更新），图片居中且不继承正文缩进。
+- 其他细节：任务列表支持批量清理；笔记插图自动同步归档副本；验证体系与测试补到 480+ 例。
 
 <details>
-<summary>历史版本摘要（v1.4.7 及更早）</summary>
+<summary>历史版本摘要（v1.4.8 及更早）</summary>
+
+- **v1.4.8**：`paraformer-zh` 转写进度实时可见；长音频后半段重复乱码自动拦截并改用 paraformer；20 分钟以上视频建议换更合适的转写模型；详细笔记结尾补写与输出额度提高。
 
 - **v1.4.7**：导出新增 Word 文档；未下载模型提交时可选手动导入或自动下载并查看进度；B 站分 P 下载断流自动回退、旧登录失效可重新扫码；修复长音频转写卡死和长笔记只写到一半。
 - **v1.4.6**：字幕可以导出 `.srt`，也可以直接导入 `.srt` / `.vtt` 生成笔记；B 站扫码成功后凭据自动加密存本机，不用每次重扫；agent 发现服务没开时会自己在后台拉起一个无头实例，闲置且无任务时自动退出；修个别电脑上脚本类型被系统登记写坏导致整页按钮失灵的故障。
@@ -69,7 +72,9 @@ VideoToNo 把「视频 → 结构化笔记」这条链路做成了一个**本地
 
 ## 🚀 便携版下载（推荐）
 
-普通用户无需安装 Python 或配置开发环境，直接下载 [最新 Release](https://github.com/like-attract/video-to-note/releases/latest) 中的 `VideoToNo-1.4.8-portable.exe`：
+普通用户无需安装 Python 或配置开发环境，直接下载 [最新 Release](https://github.com/like-attract/video-to-note/releases/latest) 中的 `VideoToNo-1.5.0-portable.exe`：
+
+> 如果双击 exe 弹出 `Could not create temporary directory!`，说明本机 `%TEMP%` 不可写（权限被改过、安全软件拦截，或临时目录被清理工具删掉）。改用同版本的 `VideoToNo-1.5.0-portable.zip`：解压后双击里面的 `VideoToNo.exe`，它不需要往临时目录解包。
 
 1. 下载并双击 exe；
 2. 等待浏览器自动打开本地页面；

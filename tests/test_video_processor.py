@@ -1,10 +1,11 @@
-import json
+﻿import json
 import urllib.error
 from pathlib import Path
 
 import pytest
 
 from backend.video_processor import (
+    SHOT_QUALITY_QN,
     BiliPage,
     SubtitleResult,
     VideoProcessor,
@@ -742,7 +743,7 @@ async def test_download_audio_falls_back_to_playurl_audio(
     assert "bilibili.com/video/BV1xM4y1z7Kt" in downloaded[0][1]
     playurl = [params for url, params in seen if url.endswith("/playurl")]
     assert playurl and playurl[0]["cid"] == 102  # ?p=2 → 第二个分 P
-    assert playurl[0]["fnval"] == 16
+    assert playurl[0]["fnval"] == 4048  # 720P/1080P 需要 4048，16 会被服务端压到 480P
     assert any("playurl 接口直连音频流" in note for note in notes)
 
 
@@ -752,7 +753,7 @@ async def test_download_preview_video_falls_back_to_usable_video_stream(
 ) -> None:
     processor = VideoProcessor(tmp_path)
     _ydl_blocked(monkeypatch, processor)
-    _api_json(monkeypatch, processor)
+    seen = _api_json(monkeypatch, processor)
     downloaded = _record_direct_downloads(monkeypatch, processor)
     notes: list[str] = []
 
@@ -760,10 +761,15 @@ async def test_download_preview_video_falls_back_to_usable_video_stream(
         _BILI_URL, "t1", {"sessdata": "abc"}, notes=notes
     )
 
-    assert path.name == "preview.m4s"
+    # P2 起预览文件统一改名 shot_preview.*，与按需截图共用同一素材源
+    assert path.name == "shot_preview.m4s"
     # 高度 >=360 里取最小的一路（240P 太小、480P 可用）
     assert downloaded[0][0].endswith("v480.m4s")
     assert any("预览视频流" in note for note in notes)
+    # playurl 不传 qn 会被服务端压回 480P，不传 fnval=4048 则拿不到 720P/1080P
+    playurl = [params for url, params in seen if url.endswith("/playurl")]
+    assert playurl and playurl[0]["fnval"] == 4048
+    assert playurl[0]["qn"] == SHOT_QUALITY_QN["preview"]
 
 
 @pytest.mark.asyncio
@@ -1002,3 +1008,5 @@ def test_scan_qr_hint_only_when_the_failure_is_about_access(
         with pytest.raises(RuntimeError) as raised:
             processor._extract_bilibili_api_info(_BILI_URL, None)
         assert ("扫码导入" in str(raised.value)) is should_hint, payload
+
+
