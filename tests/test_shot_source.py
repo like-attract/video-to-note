@@ -553,7 +553,8 @@ async def test_download_shot_source_surfaces_login_warning(
 
     class FakeProcessor:
         async def download_preview_video(
-            self, url, target_id, quality="readable", notes=None, progress=None, should_abort=None
+            self, url, target_id, cookie=None, quality="readable", notes=None,
+            progress=None, should_abort=None,
         ):
             if notes is not None:
                 notes.append("登录态失效，请重新扫码")
@@ -596,7 +597,8 @@ async def test_download_shot_source_clears_stale_warning_on_success(
 
     class FakeProcessor:
         async def download_preview_video(
-            self, url, target_id, quality="readable", notes=None, progress=None, should_abort=None
+            self, url, target_id, cookie=None, quality="readable", notes=None,
+            progress=None, should_abort=None,
         ):
             if progress is not None:
                 progress(512, 1024)
@@ -908,3 +910,109 @@ def test_shot_panel_404s_for_unknown_task(
     monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
     response = TestClient(main.app).get("/api/task/not-a-task/shots")
     assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_shot_download_uses_saved_bilibili_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """素材源下载必须带上 B 站凭据。
+
+    不带就是匿名下载：B 站只下发 480P，还会误报「登录态已失效」——用户明明刚用
+    AI 字幕跑通，日志里却出现这条提示，就是这个原因（cookie 没传进下载链路）。
+    """
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    task_id, directory = _make_task(tmp_path, "# 标题\n", [])
+    main.tasks[task_id] = main.new_task()
+    saved = {"sessdata": "S", "bili_jct": "J", "buvid3": "B"}
+    monkeypatch.setattr(main.config_store, "load_bili_credentials", lambda: saved)
+
+    seen: dict[str, object] = {}
+
+    class FakeProcessor:
+        async def download_preview_video(self, url, target_id, cookie=None, **kwargs):
+            seen["cookie"] = cookie
+            return directory / "shot_readable.mp4"
+
+        async def media_duration(self, path):
+            return 12.0
+
+        async def timeline_signature(self, path):
+            return None
+
+        @staticmethod
+        def media_dimensions(path):
+            return (1280, 720)
+
+        @staticmethod
+        def signatures_match(a, b):
+            return None
+
+    monkeypatch.setattr(main, "video_processor", FakeProcessor())
+    await main._download_shot_source(task_id, "https://www.bilibili.com/video/BV1x", "readable")
+    assert seen["cookie"] == saved
+
+
+@pytest.mark.asyncio
+async def test_shot_download_prefers_the_cookie_passed_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本次请求自带的凭据优先于本机保存的那份（页面上现填的还没落盘）。"""
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    task_id, directory = _make_task(tmp_path, "# 标题\n", [])
+    main.tasks[task_id] = main.new_task()
+    monkeypatch.setattr(
+        main.config_store, "load_bili_credentials", lambda: {"sessdata": "saved"}
+    )
+    seen: dict[str, object] = {}
+
+    class FakeProcessor:
+        async def download_preview_video(self, url, target_id, cookie=None, **kwargs):
+            seen["cookie"] = cookie
+            return directory / "shot_readable.mp4"
+
+        async def media_duration(self, path):
+            return 12.0
+
+        async def timeline_signature(self, path):
+            return None
+
+        @staticmethod
+        def media_dimensions(path):
+            return (1280, 720)
+
+        @staticmethod
+        def signatures_match(a, b):
+            return None
+
+    monkeypatch.setattr(main, "video_processor", FakeProcessor())
+    await main._download_shot_source(
+        task_id, "https://www.bilibili.com/video/BV1x", "readable", {"sessdata": "typed"}
+    )
+    assert seen["cookie"] == {"sessdata": "typed"}
+
+
+def test_blocks_use_note_timestamps_before_fuzzy_alignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """笔记里自带的 [MM:SS] 才是权威起点，模糊对齐只在没有时间戳时兜底。
+
+    用户口径：「起始时间段和小标题的起始是对应的」，之前全篇都显示未对齐。
+    """
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    notes = (
+        "# 标题\n\n"
+        "## 第一节 [00:10-00:40]\n\n"
+        "这一节的第一段。[00:12] 细节。\n\n"
+        "## 第二节 [00:50-01:00]\n\n"
+        "第二节正文。\n"
+    )
+    task_id, _directory = _make_task(
+        tmp_path, notes, [{"start": 99.0, "end": 100.0, "text": "完全无关的字幕"}]
+    )
+    body = TestClient(main.app).get(f"/api/task/{task_id}/blocks").json()
+    by_index = {entry["index"]: entry for entry in body["blocks"]}
+    assert by_index[1]["segment_start"] == pytest.approx(10.0)
+    assert by_index[1]["time_source"] == "note"
+    assert by_index[2]["segment_start"] == pytest.approx(12.0)
+    assert by_index[4]["segment_start"] == pytest.approx(50.0)

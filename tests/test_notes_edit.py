@@ -15,7 +15,10 @@ from backend.notes_edit import (
     insert_image_after_block,
     match_text,
     parse_blocks,
+    parse_timestamp,
     remove_image,
+    replace_image,
+    resolve_block_times,
 )
 
 SAMPLE = """# 课程标题
@@ -165,3 +168,59 @@ def test_block_image_files_finds_following_images() -> None:
     assert block_image_files(markdown, blocks[1]) == ["shot_1s.jpg"]
     assert block_image_files(markdown, blocks[3]) == ["shot_2s.jpg"]
     assert block_image_files(markdown, blocks[0]) == []
+
+
+def test_parse_timestamp_accepts_single_and_range_forms():
+    """笔记里的时间戳有两种写法：行内 `[00:16]` 与标题上的区间 `[00:00-00:50]`。"""
+    assert parse_timestamp("作者自述……[00:16] 仓库很大") == 16.0
+    assert parse_timestamp("## 快递分拣：只有牲口 [00:00-00:50]") == 0.0
+    assert parse_timestamp("## 结尾 [01:02:03]") == 3723.0
+    assert parse_timestamp("这一段没有时间戳") is None
+    # 脚注与普通链接不能被误认成时间戳
+    assert parse_timestamp("保守修正[^1] 见[文档](https://example.com)") is None
+
+
+def test_align_blocks_matches_a_paragraph_to_a_window_of_segments():
+    """一段话通常是三五句的改写：只跟单句比会被长度差稀释，窗口拼接才比得出来。
+
+    这条是「全篇未对齐」的回归。真实数据（159 段 / 30 块的笔记）里单句最高只有
+    0.21，按 0.25 的阈值 0 命中；窗口拼接后同样这些段落能到 0.3~0.6。
+    这里不写死阈值，只钉住两件事：段落能对上、且窗口得分必须高于任何单句。
+    """
+    segments = [
+        SimpleNamespace(text="这里边没有女人"),
+        SimpleNamespace(text="也没有男人"),
+        SimpleNamespace(text="在这里只有牲口"),
+        SimpleNamespace(text="没人把你当人"),
+        SimpleNamespace(text="外边来一车货"),
+    ]
+    block_text = (
+        "作者一上来就给快递分拣定性：这里边没有女人，也没有男人，"
+        "在这里只有牲口，没人把你当人。"
+    )
+    blocks = parse_blocks(block_text)
+    single = max(dice_similarity(block_text, s.text) for s in segments)
+    result = align_blocks(blocks, segments)
+    assert result[0] is not None and result[0].segment_index == 0
+    assert result[0].score > single, (
+        f"窗口拼接没比单句更好：窗口 {result[0].score:.3f} vs 单句 {single:.3f}"
+    )
+
+
+def test_resolve_block_times_prefers_note_timestamps_then_inherits():
+    """优先级：笔记自带时间戳 > 对上转写 > 沿用上一块（标题区间能兜住整节）。"""
+    markdown = (
+        "# 标题\n\n"
+        "## 第一节 [00:10-00:40]\n\n"
+        "这一节的第一段。[00:12] 细节。\n\n"
+        "这一节没写时间戳的第二段，应该沿用上一处。\n\n"
+        "## 第二节 [00:50-01:00]\n\n"
+        "第二节正文。\n"
+    )
+    segments = [SimpleNamespace(text="完全无关的字幕内容", start=99.0)]
+    times = resolve_block_times(parse_blocks(markdown), segments)
+    assert times[0]["seconds"] is None  # 大标题没有时间戳
+    assert times[1]["source"] == "note" and times[1]["seconds"] == 10.0
+    assert times[2]["source"] == "note" and times[2]["seconds"] == 12.0
+    assert times[3]["source"] == "inherited" and times[3]["seconds"] == 12.0
+    assert times[4]["source"] == "note" and times[4]["seconds"] == 50.0

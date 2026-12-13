@@ -1112,7 +1112,7 @@ function applyPreferencesToForm() {
     byId('screenshotMode').value = prefs.global.screenshot_mode;
     byId('screenshotQuality').value = prefs.global.screenshot_quality;
     byId('screenshotInterval').value = prefs.global.screenshot_interval;
-    byId('sourcePreference').value = prefs.global.source_preference || 'auto';
+    byId('skipSubtitles').checked = prefs.global.source_preference === 'asr';
     byId('attachGallery').checked = prefs.global.attach_gallery !== false;
     byId('useGpu').checked = prefs.global.use_gpu === true;
     byId('summaryStyle').value = prefs.global.summary_style;
@@ -1360,7 +1360,7 @@ function persistGlobals() {
     values.use_gpu = byId('useGpu').checked;
     values.summary_style = byId('summaryStyle').value;
     values.reasoning_effort = byId('reasoningEffort').value;
-    values.source_preference = byId('sourcePreference').value || 'auto';
+    values.source_preference = byId('skipSubtitles').checked ? 'asr' : 'auto';
     values.processing_mode = document.querySelector('input[name="processingMode"]:checked')?.value
         || values.processing_mode;
     values.output_mode = document.querySelector('input[name="outputMode"]:checked')?.value
@@ -1385,7 +1385,8 @@ function handleModelChange() {
 // 改动即记住：曾经只有点「保存偏好」才落盘，正常提交不保存，
 // 于是重开页面必然弹回默认档案。
 function bindPreferenceAutoSave() {
-    ['whisperModel', 'summaryStyle', 'reasoningEffort', 'screenshotMode', 'screenshotQuality', 'useGpu']
+    ['whisperModel', 'summaryStyle', 'reasoningEffort', 'screenshotMode', 'screenshotQuality',
+        'useGpu', 'skipSubtitles']
         .forEach((id) => bindListener(id, 'change', persistGlobals));
     document.querySelectorAll('input[name="processingMode"]').forEach((input) => {
         input.addEventListener('change', persistGlobals);
@@ -1775,12 +1776,12 @@ function subtitleSourceSelected() {
 
 // 本地媒体没地方取字幕：起点只能是音频 ASR，其余档置灰（选了也只会回退）
 function syncSourcePreferenceAvailability() {
-    const select = byId('sourcePreference');
-    const isLocal = byId('sourceType').value === 'local';
-    for (const option of select.options) {
-        option.disabled = isLocal && option.value !== 'asr';
-    }
-    if (isLocal) select.value = 'asr';
+    const field = byId('sourcePreferenceField');
+    if (!field) return;
+    // 本地文件与导入字幕都没有「平台字幕」可跳过：这个开关只在链接来源下有意义，
+    // 留着只会让人以为它跟上面选的来源没关系。
+    const sourceType = byId('sourceType').value;
+    field.hidden = sourceType === 'local' || sourceType === 'subtitle';
 }
 
 function toggleSourceType() {
@@ -2957,7 +2958,7 @@ function buildSummarizeConfig(
     const config = {
         video_url: videoUrl,
         prefer_subtitles: true,
-        source_preference: byId('sourcePreference').value || 'auto',
+        source_preference: byId('skipSubtitles').checked ? 'asr' : 'auto',
         whisper_model: byId('whisperModel').value,
         use_gpu: byId('useGpu').checked,
         processing_mode: forceRestart ? 'restart' : 'reuse'
@@ -3902,13 +3903,15 @@ function buildBlockControls(block, fallbackStart) {
         return row;
     }
     block._baseSeconds = base;
-    if (!aligned) {
+    // inherited：这一行没有自己的时间戳，借用了上一处（标题带了区间时就是这一节的开头）
+    const inherited = block.time_source === 'inherited' || !aligned;
+    if (inherited) {
         const hint = document.createElement('span');
         hint.className = 'note-shot-hint';
         hint.textContent = base > 0
-            ? `未对齐，按 ${formatBlockTime(base)} 截`
-            : '未对齐，按首帧 00:00 截';
-        hint.title = '这一行没有自己的对齐时间，默认取上一处对齐时间，可用 −/+ 微调';
+            ? `沿用 ${formatBlockTime(base)}`
+            : '按首帧 00:00';
+        hint.title = '这一行没有自己的时间戳，沿用上一处；可用 −/+ 微调';
         row.appendChild(hint);
     }
     let offset = blockOffsets.get(block.index) || 0;

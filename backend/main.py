@@ -1378,8 +1378,8 @@ async def get_task_blocks(task_id: str) -> dict[str, Any]:
         except (OSError, ValueError, TypeError):
             segments = []
 
-    alignments = notes_edit.align_blocks(blocks, segments) if segments else []
-    payload = notes_edit.blocks_payload(blocks, alignments)
+    times = notes_edit.resolve_block_times(blocks, segments)
+    payload = notes_edit.blocks_payload(blocks)
     shot_state = read_shot_state(task_id)
     images_by_block: dict[int, list[dict[str, Any]]] = {}
     for image in shot_state.get("images") or []:
@@ -1388,16 +1388,19 @@ async def get_task_blocks(task_id: str) -> dict[str, Any]:
         except (TypeError, ValueError):
             continue
         images_by_block.setdefault(index, []).append(image)
-    for entry in payload:
+    for entry, info in zip(payload, times):
         entry["images"] = images_by_block.get(int(entry["index"]), [])
-        segment_index = entry.get("segment_index")
-        if isinstance(segment_index, int) and 0 <= segment_index < len(segments):
-            entry["segment_start"] = round(float(segments[segment_index].start), 1)
+        seconds = info.get("seconds")
+        if seconds is not None:
+            entry["segment_start"] = round(float(seconds), 1)
+            # note=笔记自带时间戳 / aligned=对上转写 / inherited=沿用上一块
+            entry["time_source"] = info.get("source")
     return {
         "task_id": task_id,
         "block_count": len(blocks),
         "segment_count": len(segments),
-        "aligned": bool(segments),
+        # 有没有「能用的时间」才算数：笔记自带时间戳时，没有 transcript.json 也能定位
+        "aligned": any(entry.get("segment_start") is not None for entry in payload),
         "blocks": payload,
     }
 
@@ -1641,12 +1644,25 @@ async def _ensure_shot_baseline(task_id: str, state: dict[str, Any]) -> dict[str
     return state
 
 
-async def _download_shot_source(task_id: str, url: str, quality: str) -> None:
+async def _download_shot_source(
+    task_id: str,
+    url: str,
+    quality: str,
+    cookie: dict[str, str] | None = None,
+) -> None:
     """后台下载素材源；进度与结果都写回 shot_state.json。
 
     暂停或切换清晰度时会把取消开关置位，下载线程尽快停下并保留 .part 半成品；
     切回同一档位会从断点续传，不会从头再来。
+
+    ``cookie`` 必须一路带到 yt-dlp：不带就是匿名下载，B 站只给 480P，还会误报
+    「登录态已失效」。面板触发的重新下载拿不到当次请求的 cookie，退回本机保存的那份。
     """
+    if cookie is None:
+        try:
+            cookie = config_store.load_bili_credentials()
+        except Exception:  # 凭据解不开就按匿名下，提示由下载层自己给
+            cookie = None
     stop = threading.Event()
     shot_download_stops[task_id] = stop
     state = read_shot_state(task_id)
@@ -1689,6 +1705,7 @@ async def _download_shot_source(task_id: str, url: str, quality: str) -> None:
         path = await video_processor.download_preview_video(
             url,
             task_id,
+            cookie,
             quality=quality,
             notes=notes,
             progress=report_progress,
@@ -1774,10 +1791,15 @@ async def _pause_shot_download(task_id: str) -> None:
         stale.set()
 
 
-async def _start_shot_download(task_id: str, url: str, quality: str) -> None:
+async def _start_shot_download(
+    task_id: str,
+    url: str,
+    quality: str,
+    cookie: dict[str, str] | None = None,
+) -> None:
     """先暂停旧的下载任务，再挂新的：同一任务任何时候只有一个下载在跑。"""
     await _pause_shot_download(task_id)
-    job = asyncio.create_task(_download_shot_source(task_id, url, quality))
+    job = asyncio.create_task(_download_shot_source(task_id, url, quality, cookie))
     shot_download_jobs[task_id] = job
 
 
@@ -1969,26 +1991,26 @@ async def pause_shot_download(task_id: str) -> dict[str, Any]:
 
 
 async def _block_start_seconds(task_id: str, block_index: int) -> float | None:
-    """把一个块对到转写分段，返回该段的起始秒数。"""
+    """把一块对到「该截哪一秒」：笔记自带时间戳优先，没有转写也能用。"""
     directory = task_directory(task_id)
+    segments: list[TranscriptSegment] = []
     transcript_path = directory / "transcript.json"
-    if not transcript_path.is_file():
-        return None
-    try:
-        payload = json.loads(transcript_path.read_text(encoding="utf-8"))
-        segments = [
-            TranscriptSegment(
-                float(item.get("start") or 0),
-                float(item.get("end") or 0),
-                str(item.get("text") or ""),
-            )
-            for item in (payload.get("segments") or [])
-            if isinstance(item, dict)
-        ]
-    except (OSError, ValueError, TypeError):
-        return None
+    if transcript_path.is_file():
+        try:
+            payload = json.loads(transcript_path.read_text(encoding="utf-8"))
+            segments = [
+                TranscriptSegment(
+                    float(item.get("start") or 0),
+                    float(item.get("end") or 0),
+                    str(item.get("text") or ""),
+                )
+                for item in (payload.get("segments") or [])
+                if isinstance(item, dict)
+            ]
+        except (OSError, ValueError, TypeError):
+            segments = []
     notes_path = directory / "notes.md"
-    if not notes_path.is_file() or not segments:
+    if not notes_path.is_file():
         return None
     try:
         blocks = notes_edit.parse_blocks(notes_path.read_text(encoding="utf-8"))
@@ -1996,14 +2018,11 @@ async def _block_start_seconds(task_id: str, block_index: int) -> float | None:
         return None
     if block_index >= len(blocks):
         return None
-    alignments = notes_edit.align_blocks(blocks, segments)
-    if block_index >= len(alignments):
+    times = notes_edit.resolve_block_times(blocks, segments)
+    if block_index >= len(times):
         return None
-    alignment = alignments[block_index]
-    if alignment is None:
-        return None
-    segment = segments[alignment.segment_index]
-    return float(segment.start)
+    seconds = times[block_index].get("seconds")
+    return float(seconds) if seconds is not None else None
 
 
 @app.post("/api/task/{task_id}/shot")
@@ -3992,7 +4011,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                     f"正在自动下载截图素材源（清晰度：{request.screenshot_quality}）"
                 )
                 await _start_shot_download(
-                    task_id, source_url, request.screenshot_quality
+                    task_id, source_url, request.screenshot_quality, bili_cookie
                 )
             else:
                 task["logs"].append("截图素材源已登记，可在结果区手动下载")

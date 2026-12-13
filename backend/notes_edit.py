@@ -171,6 +171,26 @@ def dice_similarity(left: str, right: str) -> float:
     return 2.0 * overlap / (len(a) + len(b))
 
 
+# 笔记自带的时间戳：`[00:16]`、`[01:02:03]`、标题上的区间 `[00:00-00:50]`
+_TIMESTAMP_RE = re.compile(
+    r"\[\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})"
+    r"(?:\s*[-–—~]\s*(?:\d{1,2}:)?\d{1,2}:\d{2})?\s*\]"
+)
+
+
+def parse_timestamp(text: str) -> float | None:
+    """取文本里第一个时间戳的起始秒数。
+
+    比模糊匹配可信得多：笔记是模型按转写写的，它标出来的 `[00:16]` 就是那一句的
+    真实起点；Dice 对齐只是在没有时间戳时兜底。
+    """
+    match = _TIMESTAMP_RE.search(text or "")
+    if not match:
+        return None
+    hours, minutes, seconds = match.groups()
+    return float(int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds))
+
+
 @dataclass
 class Alignment:
     block_index: int
@@ -182,36 +202,76 @@ def align_blocks(
     blocks: Iterable[Block],
     segments: Sequence[object],
     *,
-    min_score: float = 0.25,
-    lookahead: int = 60,
+    min_score: float = 0.2,
+    lookahead: int = 80,
+    max_window: int = 6,
 ) -> list[Alignment | None]:
     """把每个块对到最像的转写分段。
 
-    块与分段在时间上同序，所以只在前一个命中位置之后 ``lookahead`` 个分段里找
-    （避免 O(n²) 全表扫），取 Dice 最高者；低于 ``min_score`` 视为"这段是模型
-    自己加的，不是原文"，返回 None。
+    对齐的是**窗口**（1~6 个连续分段拼起来）而不是单个分段：笔记里一段话通常是
+    转写里三五句的改写，只跟单句比 Dice 会被长度差稀释到 0.1 上下——实测一份
+    159 段 / 30 块的笔记，单句比对最高只有 0.21，按 0.25 的阈值是 0 命中；
+    换成窗口拼接后同样的数据能到 0.31~0.64。命中后窗口的**第一个**分段就是起点。
+
+    块与分段在时间上同序，所以只在前一个命中位置之后 ``lookahead`` 个分段里找。
     """
-    segment_texts = [str(getattr(segment, "text", "") or "") for segment in segments]
+    segment_sets = [bigrams(str(getattr(segment, "text", "") or "")) for segment in segments]
     results: list[Alignment | None] = []
     cursor = 0
     for block in blocks:
         if block.kind in {"heading", "hr"}:
             results.append(None)
             continue
-        query = match_text(block)
+        query = bigrams(match_text(block))
         if not query:
             results.append(None)
             continue
         best: Alignment | None = None
-        window_end = min(len(segment_texts), cursor + lookahead)
-        for candidate in range(cursor, window_end):
-            score = dice_similarity(query, segment_texts[candidate])
-            if score >= min_score and (best is None or score > best.score):
-                best = Alignment(block.index, candidate, round(score, 4))
+        limit = min(len(segment_sets), cursor + lookahead)
+        for start in range(cursor, limit):
+            window: set[str] = set()
+            for width in range(1, max_window + 1):
+                if start + width > len(segment_sets):
+                    break
+                window |= segment_sets[start + width - 1]
+                # 窗口比查询长太多就没有可比性，早点收
+                if len(window) > len(query) * 3 + 30:
+                    break
+                if not window:
+                    continue
+                score = 2.0 * len(query & window) / (len(query) + len(window))
+                if score >= min_score and (best is None or score > best.score):
+                    best = Alignment(block.index, start, round(score, 4))
         if best is not None:
             cursor = best.segment_index
         results.append(best)
     return results
+
+
+def resolve_block_times(
+    blocks: Sequence[Block], segments: Sequence[object]
+) -> list[dict[str, object]]:
+    """给每个块算「该截哪一秒」，返回 ``[{"seconds": float|None, "source": ...}]``。
+
+    优先级：笔记自带 ``[MM:SS]`` > 与转写分段对齐 > 沿用上一块（标题带了区间时，
+    它下面的段落至少能落到这一节的开头，而不是全篇 00:00）。
+    """
+    alignments = align_blocks(blocks, segments) if segments else [None] * len(blocks)
+    resolved: list[dict[str, object]] = []
+    current: float | None = None
+    for block, alignment in zip(blocks, alignments):
+        seconds = parse_timestamp(block.text)
+        source: str | None = "note" if seconds is not None else None
+        if seconds is None and alignment is not None:
+            segment = segments[alignment.segment_index]
+            seconds = float(getattr(segment, "start", 0) or 0)
+            source = "aligned"
+        if seconds is None:
+            seconds, source = current, ("inherited" if current is not None else None)
+        else:
+            current = seconds
+        resolved.append({"seconds": seconds, "source": source})
+    return resolved
 
 
 def block_hash(block: Block) -> str:

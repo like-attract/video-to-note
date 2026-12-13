@@ -103,16 +103,9 @@
 
         <section class="config-section" id="recognitionSection" aria-labelledby="recognitionTitle">
             <h2 id="recognitionTitle">识别设置</h2>
-            <label class="field">
-                <span>起点</span>
-                <select id="sourcePreference">
-                    <option value="auto">自动（有字幕优先用字幕）</option>
-                    <option value="up_subtitle">导入字幕（仅我上传的 .srt/.vtt）</option>
-                    <option value="platform_subtitle">平台字幕（B 站 UP 传的字幕 / YouTube 字幕）</option>
-                    <option value="ai_subtitle">AI字幕（机器生成的那种）</option>
-                    <option value="asr">音频ASR（跳过字幕，直接用本地转写）</option>
-                </select>
-                <small>多视频下载的 U 盘合集没有字幕可导入，要直接转写请选「音频ASR」。</small>
+            <label class="check-field" id="sourcePreferenceField">
+                <input type="checkbox" id="skipSubtitles">
+                <span>跳过平台字幕，直接转写音频</span>
             </label>
             <label class="field">
                 <span>转写方式</span>
@@ -557,7 +550,7 @@
 </div>
 
 <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-<script src="script.js?v=20261213-2"></script>
+<script src="script.js?v=20261213-3"></script>
 </body>
 </html>
 
