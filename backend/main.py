@@ -1807,9 +1807,13 @@ class ShotIntervalRequest(BaseModel):
 @app.get("/api/task/{task_id}/shots")
 async def get_shot_state(task_id: str) -> dict[str, Any]:
     try:
-        state = read_shot_state(task_id)
+        directory = task_directory(task_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+    # 不存在的任务要报 404：否则 task_id 打错时面板显示「未启用」，看起来像功能没生效
+    if not (directory / "task.json").is_file():
+        raise HTTPException(status_code=404, detail="任务不存在")
+    state = read_shot_state(task_id)
     state = await _ensure_shot_baseline(task_id, state)
     return shot_payload(task_id, state)
 

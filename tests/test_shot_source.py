@@ -890,3 +890,21 @@ def test_replace_image_row_keeps_the_line_in_place(
         "shot_6s.jpg": 2,
         "shot_9s.jpg": 4,
     }
+
+
+def test_shot_panel_404s_for_unknown_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """任务不存在要报 404：报 200 会让 task_id 打错时显示成「未启用」。"""
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    response = TestClient(main.app).get("/api/task/not-a-task/shots")
+    assert response.status_code == 404
+
+
+def test_shot_panel_404s_for_unknown_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """任务不存在要报 404：报 200 会让 task_id 打错时显示成「未启用」。"""
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    response = TestClient(main.app).get("/api/task/not-a-task/shots")
+    assert response.status_code == 404
