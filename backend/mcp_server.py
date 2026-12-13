@@ -329,9 +329,12 @@ async def summarize_video(
     reasoning_effort: str = "auto",
     whisper_model: str = "base",
     use_gpu: bool = False,
+    screenshot_mode: str = "off",
+    screenshot_quality: str = "readable",
     include_screenshots: bool = False,
-    screenshot_interval: int = 30,
+    screenshot_interval: int | None = None,
     prefer_subtitles: bool = True,
+    source_preference: str | None = None,
     processing_mode: str = "reuse",
     bilibili_sessdata: str | None = None,
     bilibili_bili_jct: str | None = None,
@@ -349,9 +352,16 @@ async def summarize_video(
         reasoning_effort: auto（模型默认）/ off / high / max。
         whisper_model: 无字幕时的转写模型（tiny/base/small/medium/large-v3/turbo）。
         use_gpu: 是否启用 NVIDIA GPU 转写。
-        include_screenshots: 是否附带定时截图。
-        screenshot_interval: 截图间隔秒数（5-300）。
+        include_screenshots: 是否附带定时截图（兼容旧参数的简写，等价于
+            screenshot_mode="interval"；显式给 screenshot_mode 时以它为准）。
+        screenshot_mode: off=不截图 / interval=定时截图（旧行为）/ locate=只准备素材源，
+            等用户在网页里点正文块的按钮再抽帧。
+        screenshot_quality: preview=360p / readable=720p（默认）/ sharp=1080p，
+            仅视频链接源可生效；本地文件源始终用原片。
+        screenshot_interval: 截图间隔秒数（5-300），仅 interval 档使用；省略按 30。
         prefer_subtitles: 优先使用平台字幕（默认开启）。
+        source_preference: 起点档 auto/up_subtitle/platform_subtitle/ai_subtitle/asr
+            （省略=auto；显式给档时优先于 prefer_subtitles）。
         processing_mode: reuse=复用同链接已有转录 / restart=从头处理。
         bilibili_sessdata/bilibili_bili_jct/bilibili_buvid3: B 站凭据（可省略，
             省略时使用已保存凭据；未保存也能处理，只是可能读不到 AI 字幕）。
@@ -365,6 +375,9 @@ async def summarize_video(
         "summary_style": summary_style,
         "reasoning_effort": reasoning_effort,
         "prefer_subtitles": prefer_subtitles,
+        "source_preference": source_preference,
+        "screenshot_mode": screenshot_mode if screenshot_mode != "off" or not include_screenshots
+        else "interval",        "screenshot_quality": screenshot_quality,
         "include_screenshots": include_screenshots,
         "screenshot_interval": screenshot_interval,
         "whisper_model": whisper_model,
@@ -393,6 +406,7 @@ async def transcribe_video(
     whisper_model: str = "base",
     use_gpu: bool = False,
     prefer_subtitles: bool = True,
+    source_preference: str | None = None,
     processing_mode: str = "reuse",
     bilibili_sessdata: str | None = None,
     bilibili_bili_jct: str | None = None,
@@ -410,7 +424,8 @@ async def transcribe_video(
         whisper_model: 无字幕时的本地转写模型（tiny/base/small/medium/large-v3/turbo）。
         use_gpu: 是否启用 NVIDIA GPU 转写。
         prefer_subtitles: 优先使用平台字幕（默认开启，命中时不跑转写、几乎秒回）。
-        processing_mode: reuse=复用同链接已有转录 / restart=从头处理。
+        source_preference: 起点档 auto/up_subtitle/platform_subtitle/ai_subtitle/asr
+            （省略=auto；显式给档时优先于 prefer_subtitles）。        processing_mode: reuse=复用同链接已有转录 / restart=从头处理。
         bilibili_sessdata/bilibili_bili_jct/bilibili_buvid3: B 站凭据（可省略，
             省略时使用本机已保存凭据；未保存也能处理，只是可能读不到 AI 字幕）。
     """
@@ -419,6 +434,7 @@ async def transcribe_video(
         "video_url": video_url,
         "processing_mode": processing_mode,
         "prefer_subtitles": prefer_subtitles,
+        "source_preference": source_preference,
         "whisper_model": whisper_model,
         "use_gpu": use_gpu,
     }

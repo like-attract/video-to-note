@@ -132,6 +132,10 @@ const SUBTITLE_ACCEPT = '.srt,.vtt';
 const SUBTITLE_NAME_RE = /\.(srt|vtt)$/i;
 let currentMarkdown = '';
 let currentHtml = '';
+// 截图素材源面板状态（P2）；换任务时重置
+let shotPanelState = null;
+let shotPanelTaskId = '';
+let shotPanelPolling = false;
 // 后端下发的下载名（含视频标题与 B 站分 P 名），空串时回退成时间戳名
 let currentDownloadName = '';
 let pollTimer = null;
@@ -297,7 +301,30 @@ function bindEvents() {
     bindListener('downloadMdBtn', 'click', downloadSummary);
     bindListener('copyNoteBtn', 'click', copyFullNote);
     bindListener('formatSelect', 'change', toggleImageLayout);
-    bindListener('refreshRecentTasksBtn', 'click', () => loadRecentTasks());
+    bindListener('shotQualitySelect', 'change', changeShotQuality);
+    bindListener('shotDownloadBtn', 'click', downloadShotSource);
+    bindListener('shotPauseBtn', 'click', pauseShotDownload);
+    bindListener('shotRevealBtn', 'click', revealShotFolder);
+    bindListener('shotCleanupBtn', 'click', cleanupShotPreviews);
+    bindListener('shotUploadBtn', 'click', () => {
+        const input = byId('blockImageInput');
+        if (input) input.click();
+    });
+    const shotUploadInput = byId('shotUploadInput');
+    if (shotUploadInput) {
+        shotUploadInput.addEventListener('change', () => {
+            const file = shotUploadInput.files && shotUploadInput.files[0];
+            shotUploadInput.value = '';
+            if (file) uploadShotSource(file);
+        });
+    }
+    bindListener('refreshRecentTasksBtn', 'click', () => loadRecentTasks(false, true));
+bindListener('cleanupRecentTasksBtn', 'click', toggleRecentCleanup);
+bindListener('recentCleanupExit', 'click', toggleRecentCleanup);
+bindListener('recentCleanupDelete', 'click', deleteSelectedRecentTasks);
+bindListener('recentSelectAll', 'change', (event) => {
+    selectAllRecentTasks(Boolean(event.target && event.target.checked));
+});
     const recentTaskList = byId('recentTaskList');
     if (recentTaskList) {
         recentTaskList.addEventListener('click', (event) => {
@@ -364,7 +391,7 @@ function bindEvents() {
     bindListener('biliPagesNoneBtn', 'click', () => setBiliPagesSelection('none'));
     bindListener('biliPagesInvertBtn', 'click', () => setBiliPagesSelection('invert'));
     initBiliLogin();
-    bindListener('includeScreenshots', 'change', toggleScreenshotSettings);
+    bindListener('screenshotMode', 'change', toggleScreenshotSettings);
     bindListener('localFile', 'change', () => {
         updateFileInfo();
         resetSubmitLabel();
@@ -459,13 +486,19 @@ function armRecentTasksElapsedTicker() {
     }, 1000);
 }
 
-async function loadRecentTasks(silent = false) {
+async function loadRecentTasks(silent = false, verify = false) {
     const refreshButton = byId('refreshRecentTasksBtn');
     refreshButton.disabled = true;
     try {
-        const response = await fetch(`${API_BASE}/tasks`, { cache: 'no-store' });
+        const url = verify ? `${API_BASE}/tasks?verify=1` : `${API_BASE}/tasks`;
+        const response = await fetch(url, { cache: 'no-store' });
         const data = await readResponse(response, '读取最近任务失败');
-        renderRecentTasks(Array.isArray(data.tasks) ? data.tasks : []);
+        const items = Array.isArray(data.tasks) ? data.tasks : [];
+        recentTasksCache = items;
+        if (verify && Array.isArray(data.pruned) && data.pruned.length) {
+            showToast(`已移除 ${data.pruned.length} 个本地文件缺失的任务`, 'success');
+        }
+        renderRecentTasks(items);
     } catch (error) {
         if (!silent) showToast(error.message, 'error');
     } finally {
@@ -508,6 +541,28 @@ function renderRecentTasks(tasks) {
         text.className = 'recent-task-text';
         text.append(title, meta);
         button.append(text, status);
+        if (recentCleanupMode) {
+            // 清理模式：整行变成勾选开关，避免误打开任务
+            button.addEventListener(
+                'click',
+                (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    toggleRecentSelected(task.task_id);
+                },
+                true
+            );
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.className = 'recent-task-checkbox';
+            box.checked = recentSelected.has(task.task_id);
+            box.addEventListener('click', (event) => {
+                event.stopPropagation();
+                toggleRecentSelected(task.task_id);
+            });
+            row.classList.toggle('selected', recentSelected.has(task.task_id));
+            row.append(box);
+        }
         row.append(button);
         // 排队中/处理中只能取消（后端拒绝删除运行中的任务）；未开始的任务可以直接删掉，
         // 否则上传后放弃的孤儿任务会永久占着最近任务列表
@@ -525,6 +580,80 @@ function renderRecentTasks(tasks) {
         list.append(row);
     });
     armRecentTasksElapsedTicker();
+}
+
+let recentTasksCache = [];
+let recentCleanupMode = false;
+const recentSelected = new Set();
+
+function recentTaskIsSelectable(task) {
+    return !LIVE_TASK_STATUSES.includes(task.status);
+}
+
+function updateRecentCleanupBar() {
+    const bar = byId('recentCleanupBar');
+    if (!bar) return;
+    bar.hidden = !recentCleanupMode;
+    const button = byId('recentCleanupDelete');
+    const count = byId('recentSelectedCount');
+    if (button) button.disabled = recentSelected.size === 0;
+    if (count) count.textContent = `已选 ${recentSelected.size} 项`;
+    byId('cleanupRecentTasksBtn').textContent = recentCleanupMode ? '退出清理' : '清理';
+}
+
+function toggleRecentCleanup() {
+    recentCleanupMode = !recentCleanupMode;
+    if (!recentCleanupMode) recentSelected.clear();
+    renderRecentTasks(recentTasksCache);
+    updateRecentCleanupBar();
+}
+
+function toggleRecentSelected(taskId) {
+    const task = recentTasksCache.find((item) => item.task_id === taskId);
+    if (task && !recentTaskIsSelectable(task)) {
+        showToast('运行中的任务不能直接删除，请先取消', 'error');
+        return;
+    }
+    if (recentSelected.has(taskId)) recentSelected.delete(taskId);
+    else recentSelected.add(taskId);
+    renderRecentTasks(recentTasksCache);
+    updateRecentCleanupBar();
+}
+
+async function deleteSelectedRecentTasks() {
+    if (!recentSelected.size) return;
+    if (!window.confirm(`将删除选中的 ${recentSelected.size} 个任务及其本地文件，删除后无法恢复。确定删除吗？`)) {
+        return;
+    }
+    const ids = [...recentSelected];
+    try {
+        const response = await fetch(`${API_BASE}/tasks/delete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_ids: ids })
+        });
+        const data = await readResponse(response, '批量删除失败');
+        recentSelected.clear();
+        await loadRecentTasks(true, true);
+        const skipped = Array.isArray(data.skipped) ? data.skipped.length : 0;
+        showToast(
+            skipped
+                ? `已删除 ${data.deleted.length} 个，跳过 ${skipped} 个（运行中或不存在）`
+                : `已删除 ${data.deleted.length} 个任务`,
+            skipped ? 'error' : 'success'
+        );
+    } catch (error) {
+        showToast(`删除失败：${error.message}`, 'error');
+    }
+}
+
+function selectAllRecentTasks(checked) {
+    recentSelected.clear();
+    if (checked) {
+        recentTasksCache.filter(recentTaskIsSelectable).forEach((task) => recentSelected.add(task.task_id));
+    }
+    renderRecentTasks(recentTasksCache);
+    updateRecentCleanupBar();
 }
 
 async function deleteStoppedTask(taskId) {
@@ -631,6 +760,8 @@ function removeLegacySecrets() {
 
 const GLOBAL_PREF_KEYS = [
     'whisper_model',
+    'screenshot_mode',
+    'screenshot_quality',
     'screenshot_interval',
     'include_screenshots',
     'use_gpu',
@@ -654,11 +785,15 @@ function defaultPrefs() {
         confirmations: { whisper_download: {} },
         global: {
             whisper_model: 'base',
-            screenshot_interval: '10',
+            screenshot_mode: 'off',
+            screenshot_quality: 'readable',
+            screenshot_interval: '30',
+            attach_gallery: true,
             include_screenshots: false,
             use_gpu: false,
             summary_style: 'detailed',
             reasoning_effort: 'auto',
+            source_preference: 'auto',
             processing_mode: 'restart',
             output_mode: 'note'
         },
@@ -666,6 +801,24 @@ function defaultPrefs() {
         asr: { provider: '', by_provider: {} },
         update: { ignored_version: '' }
     };
+}
+
+const SCREENSHOT_MODES = ['off', 'locate', 'interval'];
+const SCREENSHOT_QUALITIES = ['preview', 'readable', 'sharp'];
+
+// 1.4.8 及更早只存了「附带定时截图」这一个布尔勾选：勾过的按「定时截图」继续（间隔沿用旧值），
+// 没勾的就是「不启用」。老 task.json 由后端做同一套映射，两边口径必须一致。
+function normalizeScreenshotPrefs(global) {
+    if (!SCREENSHOT_MODES.includes(global.screenshot_mode)) {
+        global.screenshot_mode = global.include_screenshots === true ? 'interval' : 'off';
+    }
+    if (!SCREENSHOT_QUALITIES.includes(global.screenshot_quality)) {
+        global.screenshot_quality = 'readable';
+    }
+    const interval = Number.parseInt(global.screenshot_interval, 10);
+    global.screenshot_interval = String(
+        Math.min(300, Math.max(5, Number.isFinite(interval) ? interval : 30))
+    );
 }
 
 function readStoredPrefs() {
@@ -787,6 +940,7 @@ function migrateLegacyPrefs() {
     });
     next.global.include_screenshots = next.global.include_screenshots === 'true';
     next.global.use_gpu = next.global.use_gpu === 'true';
+    normalizeScreenshotPrefs(next.global);
     // 「最大」这一档已从界面上去掉（实测对笔记任务是净伤害，见后端 generate_summary 那条）；
     // 存过它的旧偏好按「质量」处理，不要静默变成"自动"
     if (next.global.reasoning_effort === 'max') {
@@ -828,10 +982,14 @@ function mergePrefs(stored) {
         });
     }
     if (stored.global && typeof stored.global === 'object') {
+        // 老版 schema 2 只存了 include_screenshots：先抹掉默认的 off，
+        // 才能让下面那条旧布尔勾选真正生效（否则会被当成"用户选过 off"）。
+        if (stored.global.screenshot_mode === undefined) delete next.global.screenshot_mode;
         GLOBAL_PREF_KEYS.forEach((key) => {
             const value = stored.global[key];
             if (value !== undefined && value !== null) next.global[key] = value;
         });
+        normalizeScreenshotPrefs(next.global);
     }
     if (stored.confirmations && typeof stored.confirmations === 'object') {
         const confirmed = stored.confirmations.whisper_download;
@@ -951,8 +1109,11 @@ function applyPreferencesToForm() {
     byId('whisperModel').value = prefs.global.whisper_model;
     snapshotWhisperLabels();
     refreshWhisperModelHints();
+    byId('screenshotMode').value = prefs.global.screenshot_mode;
+    byId('screenshotQuality').value = prefs.global.screenshot_quality;
     byId('screenshotInterval').value = prefs.global.screenshot_interval;
-    byId('includeScreenshots').checked = prefs.global.include_screenshots === true;
+    byId('sourcePreference').value = prefs.global.source_preference || 'auto';
+    byId('attachGallery').checked = prefs.global.attach_gallery !== false;
     byId('useGpu').checked = prefs.global.use_gpu === true;
     byId('summaryStyle').value = prefs.global.summary_style;
     // 存过「最大」的旧偏好落到「质量」而不是被判成非法值退回 auto：
@@ -1191,11 +1352,15 @@ function persistGlobals() {
     normalizeScreenshotInterval();
     const values = prefs.global;
     values.whisper_model = byId('whisperModel').value || values.whisper_model;
+    values.screenshot_mode = screenshotMode();
+    values.screenshot_quality = byId('screenshotQuality').value || values.screenshot_quality;
     values.screenshot_interval = byId('screenshotInterval').value;
-    values.include_screenshots = byId('includeScreenshots').checked;
+    values.attach_gallery = byId('attachGallery').checked;
+    values.include_screenshots = values.screenshot_mode !== 'off';
     values.use_gpu = byId('useGpu').checked;
     values.summary_style = byId('summaryStyle').value;
     values.reasoning_effort = byId('reasoningEffort').value;
+    values.source_preference = byId('sourcePreference').value || 'auto';
     values.processing_mode = document.querySelector('input[name="processingMode"]:checked')?.value
         || values.processing_mode;
     values.output_mode = document.querySelector('input[name="outputMode"]:checked')?.value
@@ -1220,7 +1385,7 @@ function handleModelChange() {
 // 改动即记住：曾经只有点「保存偏好」才落盘，正常提交不保存，
 // 于是重开页面必然弹回默认档案。
 function bindPreferenceAutoSave() {
-    ['whisperModel', 'summaryStyle', 'reasoningEffort', 'includeScreenshots', 'useGpu']
+    ['whisperModel', 'summaryStyle', 'reasoningEffort', 'screenshotMode', 'screenshotQuality', 'useGpu']
         .forEach((id) => bindListener(id, 'change', persistGlobals));
     document.querySelectorAll('input[name="processingMode"]').forEach((input) => {
         input.addEventListener('change', persistGlobals);
@@ -1608,6 +1773,16 @@ function subtitleSourceSelected() {
     return byId('sourceType').value === 'subtitle';
 }
 
+// 本地媒体没地方取字幕：起点只能是音频 ASR，其余档置灰（选了也只会回退）
+function syncSourcePreferenceAvailability() {
+    const select = byId('sourcePreference');
+    const isLocal = byId('sourceType').value === 'local';
+    for (const option of select.options) {
+        option.disabled = isLocal && option.value !== 'asr';
+    }
+    if (isLocal) select.value = 'asr';
+}
+
 function toggleSourceType() {
     const isSubtitle = subtitleSourceSelected();
     const hasFile = fileSourceSelected();
@@ -1617,6 +1792,7 @@ function toggleSourceType() {
     byId('filePickerLabel').textContent = isSubtitle ? '选择字幕文件' : '选择媒体文件';
     // 字幕导入既没有媒体可抽帧，也没有 Whisper 可用：整块识别设置留着只会让人以为还要选模型
     byId('recognitionSection').hidden = isSubtitle;
+    syncSourcePreferenceAvailability();
     updateFileInfo();
     updateBiliHint();
     if (hasFile) {
@@ -1654,7 +1830,8 @@ function setOutputMode(mode) {
 function applyOutputMode() {
     const transcript = isTranscriptMode();
     // 笔记专用设置整组藏掉（不是灰掉）：这条路上没有大模型调用，也没有第 5 步截图
-    ['summaryStyleField', 'reasoningEffortField', 'includeScreenshotsField', 'screenshotIntervalField']
+    ['summaryStyleField', 'reasoningEffortField', 'screenshotModeField',
+        'screenshotIntervalField', 'screenshotQualityField']
         .forEach((id) => {
             const element = byId(id);
             if (element) element.hidden = transcript;
@@ -2150,13 +2327,24 @@ function updateFileInfo() {
     }
     fileInfo.textContent = file
         ? `${file.name} · ${formatBytes(file.size)}`
-        : `支持常见视频格式，单个文件不超过 ${maxUploadLabel}；大文件未勾选截图时自动只保留音频`;
+        : `支持常见视频格式，单个文件不超过 ${maxUploadLabel}；大文件在未启用截图时自动只保留音频`;
+}
+
+function screenshotMode() {
+    const select = byId('screenshotMode');
+    return select && SCREENSHOT_MODES.includes(select.value) ? select.value : 'off';
 }
 
 function toggleScreenshotSettings() {
-    const enabled = byId('includeScreenshots').checked;
-    byId('screenshotInterval').disabled = !enabled;
-    byId('screenshotIntervalField').classList.toggle('is-muted', !enabled);
+    const mode = screenshotMode();
+    // 仅转录整组已经藏掉了，这里不能再把字段翻出来
+    const transcript = isTranscriptMode();
+    const intervalField = byId('screenshotIntervalField');
+    const qualityField = byId('screenshotQualityField');
+    const attachField = byId('attachGalleryField');
+    if (intervalField) intervalField.hidden = transcript || mode !== 'interval';
+    if (qualityField) qualityField.hidden = transcript || mode !== 'locate';
+    if (attachField) attachField.hidden = transcript || mode !== 'interval';
 }
 
 const WHISPER_MODEL_SIZES = {
@@ -2577,6 +2765,9 @@ async function cancelModelDownloadDialog() {
 }
 
 function normalizeScreenshotInterval() {
+    // 三档互斥：只有「定时截图」需要间隔，其余两档下发 null，
+    // 后端对应字段是 int | None——否则缺省会撞 422（见修改方案 第 10 节第 2 条）
+    if (screenshotMode() !== 'interval') return null;
     const input = byId('screenshotInterval');
     const value = Math.min(300, Math.max(5, Number.parseInt(input.value, 10) || 30));
     input.value = String(value);
@@ -2656,7 +2847,7 @@ async function startSummary(options = {}) {
             addLog(request.sourceType === 'subtitle' ? '正在上传字幕文件' : '正在上传本地视频');
             // 仅转录不会走截图阶段，上传时就不必让后端保留视频轨；字幕导入没有媒体可截
             const wantScreenshots = request.sourceType !== 'subtitle'
-                && !request.transcriptOnly && byId('includeScreenshots').checked;
+                && !request.transcriptOnly && screenshotMode() !== 'off';
             const uploadResult = await uploadLocalFile(request.file, wantScreenshots);
             // 文件位置由 upload_task_id 的任务记录携带；video_url 只放网络链接
             uploadTaskId = uploadResult.task_id;
@@ -2766,6 +2957,7 @@ function buildSummarizeConfig(
     const config = {
         video_url: videoUrl,
         prefer_subtitles: true,
+        source_preference: byId('sourcePreference').value || 'auto',
         whisper_model: byId('whisperModel').value,
         use_gpu: byId('useGpu').checked,
         processing_mode: forceRestart ? 'restart' : 'reuse'
@@ -2801,8 +2993,13 @@ function buildSummarizeConfig(
             model: modelConfig.model
         };
         if (typedKey) llmConfig.api_key = typedKey;
+        const mode = screenshotMode();
+        config.screenshot_mode = mode;
+        config.screenshot_quality = byId('screenshotQuality').value || 'readable';
         config.screenshot_interval = normalizeScreenshotInterval();
-        config.include_screenshots = byId('includeScreenshots').checked;
+        config.attach_gallery = mode === 'interval' && byId('attachGallery').checked;
+        // 旧后端只认这个布尔值：三档时代继续下发，让没升级的后端至少还能按「有没有截图」走
+        config.include_screenshots = mode !== 'off';
         config.summary_style = byId('summaryStyle').value;
         config.reasoning_effort = byId('reasoningEffort').value;
         config.llm_config = llmConfig;
@@ -3342,6 +3539,7 @@ async function showResult(result) {
         content.innerHTML = renderMarkdown(currentHtml);
     }
     byId('resultArea').hidden = false;
+    refreshShotPanel().then(() => enhanceNoteBlocks());
     byId('downloadMdBtn').disabled = false;
     byId('copyNoteBtn').disabled = false;
     const outputDirectory = typeof result.output_directory === 'string'
@@ -3410,7 +3608,7 @@ function renderTranscript(content, text) {
 
 // 1.4.1 之前笔记里写的是 ./images/，磁盘上一直是 frames/；两种都要认，
 // 否则历史任务重新打开时截图照样显示不出来。
-const NOTE_IMAGE_RE = /!\[([^\]]*)\]\(\.\/(?:frames|images)\/([^)]+)\)/g;
+const NOTE_IMAGE_RE = /!\[([^\]]*)\]\(\.?\/?(?:frames|images)\/([^)]+)\)/g;
 const SERVED_IMAGE_RE = new RegExp(
     `!\\[([^\\]]*)\\]\\((${API_BASE}/image/[^)]+)\\)`,
     'g'
@@ -3481,6 +3679,773 @@ function renderMarkdownBase(markdown) {
     });
 }
 
+// ---------------- 截图素材源面板（P2） ----------------
+
+function shotStateLabel(state, source) {
+    if (!state || state === 'off') return '未启用';
+    if (state === 'pending') return '未下载';
+    if (state === 'busy') return '下载中';
+    if (state === 'paused') return '已暂停';
+    if (state === 'error') return '素材源出错';
+    if (!source) return '待设置';
+    if (source.kind === 'file') return '本地视频';
+    if (source.ready) return '已就绪';
+    return '未下载';
+}
+
+async function refreshShotPanel() {
+    const panel = byId('shotPanel');
+    if (!panel || !currentTaskId) {
+        if (panel) panel.hidden = true;
+        return;
+    }
+    try {
+        const response = await fetch(`${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots`);
+        if (!response.ok) throw new Error('读取截图素材源失败');
+        const data = await response.json();
+        shotPanelTaskId = currentTaskId;
+        shotPanelState = data;
+        renderShotPanel(data);
+    } catch (error) {
+        shotPanelTaskId = '';
+        panel.hidden = true;
+    }
+}
+
+function renderShotPanel(payload) {
+    const panel = byId('shotPanel');
+    if (!panel) return;
+    const shot = (payload && payload.shot) || {};
+    const source = shot.source || {};
+    // 旧后端不返回 shot.state，这里按 mode/source 兜底推导，避免徽标恒「未启用」
+    const state = shot.state || (source.error
+        ? 'error'
+        : source.kind === 'file'
+            ? 'ready'
+            : source.kind === 'url'
+                ? (source.downloaded && source.ready
+                    ? 'ready'
+                    : (source.paused
+                        ? 'paused'
+                        : (source.progress > 0 && source.progress < 100 ? 'busy' : 'pending')))
+                : (shot.mode && shot.mode !== 'off' ? 'unset' : 'off'));
+    panel.hidden = false;
+    const badge = byId('shotStateBadge');
+    if (badge) {
+        badge.textContent = shotStateLabel(state, source);
+        badge.dataset.state = state === 'error'
+            ? 'error'
+            : state === 'ready'
+                ? 'ready'
+                : state === 'busy' || state === 'paused'
+                    ? 'busy'
+                    : 'setup';
+    }
+    const detail = byId('shotSourceDetail');
+    if (detail) {
+        const pieces = [];
+        const durationText = source.duration ? formatPageDuration(Number(source.duration)) : '';
+        if (durationText) pieces.push(durationText);
+        if (state === 'pending' && source.kind === 'url') {
+            pieces.push('尚未下载，选好清晰度后点「重新下载」');
+        } else if (state === 'paused' && source.kind === 'url') {
+            const percent = Number(source.progress || 0);
+            const downloaded = Number(source.downloaded_bytes || 0);
+            const total = Number(source.total_bytes || 0);
+            pieces.push(total
+                ? `已暂停 ${percent}%（${formatBytes(downloaded)} / ${formatBytes(total)}）`
+                : `已暂停 ${percent}%`);
+            pieces.push('进度已保留，点「重新下载」或切回该档位继续');
+        } else if (state === 'busy' && source.kind === 'url') {
+            const percent = Number(source.progress || 0);
+            const downloaded = Number(source.downloaded_bytes || 0);
+            const total = Number(source.total_bytes || 0);
+            pieces.push(total
+                ? `下载中 ${percent}%（${formatBytes(downloaded)} / ${formatBytes(total)}）`
+                : `下载中 ${percent}%`);
+            if (source.paused) pieces.push('已暂停，进度已保留，点「重新下载」继续');
+        } else if (source.kind === 'file') {
+            const sizeText = shot.media_size ? formatBytes(shot.media_size) : '';
+            if (sizeText) pieces.push(sizeText);
+            pieces.push(source.name ? `本地：${source.name}` : '本地视频');
+        } else if (source.kind === 'url') {
+            const sizeText = shot.media_size ? formatBytes(shot.media_size) : '';
+            if (sizeText) pieces.push(sizeText);
+            const targetHeights = { preview: 360, readable: 720, sharp: 1080 };
+            const target = targetHeights[shot.quality] || 0;
+            if (source.width && source.height) {
+                pieces.push(`${source.width}×${source.height}`);
+                if (target && Number(source.height) < target) {
+                    pieces.push(`源最高仅 ${source.height}P`);
+                }
+            }
+            pieces.push('从原视频地址获取');
+        } else if (!source.kind) {
+            pieces.push('任务未生成截图，可上传本地视频或改从地址获取');
+        }
+        if (shot.error || source.error) pieces.push(shot.error || source.error);
+        detail.textContent = pieces.join(' · ');
+        const warningEl = byId('shotSourceWarning');
+        if (warningEl) {
+            const warning = source.warning || '';
+            warningEl.hidden = !warning;
+            warningEl.textContent = warning;
+        }
+    }
+    const select = byId('shotQualitySelect');
+    if (select) {
+        select.value = shot.quality || 'readable';
+        // 下载中可以切档：后端会先暂停当前下载并保留进度，切回来续传
+        select.disabled = source.kind === 'file';
+    }
+    const pauseBtn = byId('shotPauseBtn');
+    if (pauseBtn) {
+        pauseBtn.hidden = state !== 'busy';
+        pauseBtn.disabled = !currentTaskId;
+    }
+    const downloadBtn = byId('shotDownloadBtn');
+    if (downloadBtn) {
+        downloadBtn.disabled = state === 'busy' || !currentTaskId;
+    }
+    const revealBtn = byId('shotRevealBtn');
+    if (revealBtn) {
+        // 有实际文件才可定位：以 media_path 为准，不只认 ready
+        revealBtn.disabled = !(payload && payload.media_path) || !currentTaskId;
+    }
+    if (state === 'busy' && !shotPanelPolling) {
+        // 定位档生成后素材在后台自动下载：面板一进来就是「下载中」，续轮询到就绪
+        pollShotPanelUntilSettled(240, 3000);
+    }
+}
+
+// ---------------- P3 点行截图（块渲染 + 控件注入） ----------------
+// 块序号来自后端 GET /blocks（唯一真源）。控件一律 document.createElement 注入，
+// 不拼进 Markdown 字符串——DOMPurify 的白名单会丢掉 button/select/input。
+
+let notesBlocksPayload = null;
+let notesBlocksTaskId = '';
+const blockOffsets = new Map();
+
+function formatBlockTime(seconds) {
+    const value = Math.max(0, Math.round(Number(seconds) || 0));
+    return `${String(Math.floor(value / 60)).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`;
+}
+
+function notesLocateGatewayOpen() {
+    const shot = (shotPanelState && shotPanelState.shot) || null;
+    const mediaPath = shotPanelState && shotPanelState.media_path;
+    return Boolean(shot && shot.mode === 'locate' && mediaPath);
+}
+
+async function fetchNotesBlocks(taskId) {
+    const response = await fetch(
+        `${API_BASE}/task/${encodeURIComponent(taskId)}/blocks`,
+        { cache: 'no-store' }
+    );
+    return readResponse(response, '读取笔记块失败');
+}
+
+function truncateDisplayWidth(text, maxUnits) {
+    // 汉字按 2 个单位算，八个汉字的长度约等于 16 个单位
+    let units = 0;
+    let out = '';
+    for (const ch of String(text || '')) {
+        const width = /[\u3400-\u9fff\uf900-\ufaff]/.test(ch) ? 2 : 1;
+        if (units + width > maxUnits) return `${out}…`;
+        units += width;
+        out += ch;
+    }
+    return out;
+}
+
+function shotControlButton(text, title, onClick) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'note-shot-btn';
+    button.textContent = text;
+    button.title = title || text;
+    button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        onClick(button);
+    });
+    return button;
+}
+
+function buildBlockControls(block, fallbackStart) {
+    const row = document.createElement('span');
+    row.className = 'note-block-controls';
+    // 只有图片行才显示「替换/换本地图/删除」；正文行即使挂了图也保持截图控件
+    if (block.kind === 'image') {
+        const fileMatch = String(block.text || '').match(/frames\/([^)\s]+)/);
+        const fileName = fileMatch ? fileMatch[1] : '';
+        // 图片行「换本地图」只替换这一张：记下文件名，上传时按文件精准替换
+        block._replaceFile = fileName;
+        if (fileName) {
+            const label = document.createElement('span');
+            label.className = 'note-shot-filename';
+            label.textContent = truncateDisplayWidth(fileName, 16);
+            label.title = fileName;
+            row.appendChild(label);
+        }
+        row.appendChild(shotControlButton('换本地图', '用本地图片替换这张截图', () => pickBlockImage(block)));
+        row.appendChild(shotControlButton('删除', '删掉这张截图', () => deleteBlockImage(block)));
+        return row;
+    }
+    const aligned = typeof block.segment_start === 'number';
+    // 没有自己对齐时间的行沿用上一处对齐时间：保证每一行都能截图
+    const base = aligned ? Number(block.segment_start) : fallbackStart;
+    if (typeof base !== 'number') {
+        const hint = document.createElement('span');
+        hint.className = 'note-shot-hint';
+        hint.textContent = '未对齐';
+        row.appendChild(hint);
+        return row;
+    }
+    block._baseSeconds = base;
+    if (!aligned) {
+        const hint = document.createElement('span');
+        hint.className = 'note-shot-hint';
+        hint.textContent = base > 0
+            ? `未对齐，按 ${formatBlockTime(base)} 截`
+            : '未对齐，按首帧 00:00 截';
+        hint.title = '这一行没有自己的对齐时间，默认取上一处对齐时间，可用 −/+ 微调';
+        row.appendChild(hint);
+    }
+    let offset = blockOffsets.get(block.index) || 0;
+    const timeLabel = document.createElement('span');
+    timeLabel.className = 'note-shot-time';
+    const paint = () => {
+        const value = base + offset;
+        timeLabel.textContent = offset
+            ? `${formatBlockTime(value)} ${offset > 0 ? '+' : ''}${offset}s`
+            : formatBlockTime(value);
+    };
+    paint();
+    const shift = (delta) => {
+        offset = Math.max(-600, Math.min(600, offset + delta));
+        blockOffsets.set(block.index, offset);
+        paint();
+    };
+    row.appendChild(shotControlButton('−', '提前 1 秒（Shift 10 秒）', () => shift(-eventShiftTarget())));
+    row.appendChild(timeLabel);
+    row.appendChild(shotControlButton('+', '延后 1 秒（Shift 10 秒）', () => shift(eventShiftTarget())));
+    const camera = shotControlButton('📷', '截取这一行对应画面', () => insertShotAtBlock(block, false));
+    row.appendChild(camera);
+    const clipboardShot = shotControlButton('📋', '插入剪贴板里的截图（先 Win+Shift+S 截好）', () => insertClipboardShot(block));
+    row.appendChild(clipboardShot);
+    return row;
+}
+
+// Shift 按下时步长 10 秒；键盘状态与点击同帧，用全局记录最省事
+let shotStepModifier = 1;
+document.addEventListener('keydown', (event) => {
+    if (event.key === 'Shift') shotStepModifier = 10;
+});
+document.addEventListener('keyup', (event) => {
+    if (event.key === 'Shift') shotStepModifier = 1;
+});
+function eventShiftTarget() {
+    return shotStepModifier;
+}
+
+function renderNotesWithBlocks(content, payload) {
+    const blocks = (payload && payload.blocks) || [];
+    if (!content || !blocks.length) return false;
+    content.innerHTML = '';
+    let index = 0;
+    // 第一行（标题等）按视频第一帧截；后续未对齐行沿用上一处对齐时间
+    let prevStart = 0;
+    while (index < blocks.length) {
+        if (blocks[index].kind === 'list_item') {
+            // 连续的列表项必须一起渲染，否则每个 li 会被包成独立的 <ul>（D2：不劈断列表）
+            const group = [];
+            while (index < blocks.length && blocks[index].kind === 'list_item') {
+                group.push(blocks[index]);
+                index += 1;
+            }
+            const wrapper = document.createElement('div');
+            wrapper.className = 'note-block-list';
+            wrapper.innerHTML = renderMarkdown(
+                replaceImagePaths(group.map((item) => item.text).join('\n'))
+            );
+            // 嵌套列表的 li 也按深度优先顺序出现在 querySelectorAll('li') 里，
+            // 与后端 parse_blocks 的行顺序一致；数量对不上时也尽量挂上前 N 个，
+            // 避免出现"完全没有悬停块"的行
+            const items = wrapper.querySelectorAll('li');
+            const count = Math.min(items.length, group.length);
+            for (let position = 0; position < count; position += 1) {
+                const block = group[position];
+                const item = items[position];
+                item.dataset.blockIndex = String(block.index);
+                item.classList.add('note-block-item');
+                item.appendChild(buildBlockControls(block, prevStart));
+                if (typeof block.segment_start === 'number') prevStart = block.segment_start;
+            }
+            content.appendChild(wrapper);
+            continue;
+        }
+        const block = blocks[index];
+        index += 1;
+        const shell = document.createElement('div');
+        shell.className = 'note-block';
+        shell.dataset.blockIndex = String(block.index);
+        shell.innerHTML = renderMarkdown(replaceImagePaths(block.text));
+        shell.appendChild(buildBlockControls(block, prevStart));
+        if (typeof block.segment_start === 'number') prevStart = block.segment_start;
+        content.appendChild(shell);
+    }
+    return true;
+}
+
+async function enhanceNoteBlocks() {
+    if (!currentTaskId || isTranscriptTask || !notesLocateGatewayOpen()) return;
+    try {
+        const payload = await fetchNotesBlocks(currentTaskId);
+        if (!payload || !payload.aligned) return;
+        if (notesBlocksTaskId !== currentTaskId) {
+            blockOffsets.clear();
+            notesBlocksTaskId = currentTaskId;
+        }
+        notesBlocksPayload = payload;
+        renderNotesWithBlocks(byId('markdownContent'), payload);
+    } catch (error) {
+        // 控件是增强项：读不到块清单就保持普通渲染
+        console.warn('点行截图控件未启用：', error);
+    }
+}
+
+async function refreshNotesAfterShot() {
+    if (!currentTaskId) return;
+    const payload = await fetchNotesBlocks(currentTaskId);
+    notesBlocksPayload = payload;
+    try {
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/note`,
+            { cache: 'no-store' }
+        );
+        const data = await readResponse(response, '读取笔记正文失败');
+        if (typeof data.markdown === 'string') {
+            currentMarkdown = data.markdown;
+            currentHtml = replaceImagePaths(data.markdown);
+        }
+    } catch (error) {
+        console.warn('重新读取笔记正文失败：', error);
+    }
+    renderNotesWithBlocks(byId('markdownContent'), payload);
+    await refreshShotPanel();
+}
+
+async function insertShotAtBlock(block, replace) {
+    if (!currentTaskId) return;
+    const offset = blockOffsets.get(block.index) || 0;
+    const base = typeof block._baseSeconds === 'number'
+        ? block._baseSeconds
+        : (typeof block.segment_start === 'number' ? Number(block.segment_start) : 0);
+    try {
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shot`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    block_index: block.index,
+                    offset_seconds: offset,
+                    base_seconds: base,
+                    replace_file: replace ? (block._replaceFile || null) : null
+                })
+            }
+        );
+        await readResponse(response, replace ? '替换截图失败' : '插入截图失败');
+        showToast(replace ? '截图已替换' : '截图已插入', 'success');
+        await refreshNotesAfterShot();
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+let pendingUploadBlock = null;
+
+function pickBlockImage(block) {
+    pendingUploadBlock = block;
+    const input = byId('blockImageInput');
+    if (!input) return;
+    if (!input.dataset.bound) {
+        input.dataset.bound = '1';
+        input.addEventListener('change', async () => {
+            const file = input.files && input.files[0];
+            input.value = '';
+            if (file) await uploadBlockImage(file);
+        });
+    }
+    input.click();
+}
+
+async function uploadBlockImage(file) {
+    const block = pendingUploadBlock;
+    if (!block || !currentTaskId) return;
+    const form = new FormData();
+    form.append('file', file);
+    form.append('block_index', String(block.index));
+    if (block._replaceFile) form.append('target_file', block._replaceFile);
+    try {
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shot/upload`,
+            { method: 'POST', body: form }
+        );
+        await readResponse(response, '上传图片失败');
+        showToast('截图已替换为本地图片', 'success');
+        await refreshNotesAfterShot();
+    } catch (error) {
+        showToast(error.message, 'error');
+    } finally {
+        pendingUploadBlock = null;
+    }
+}
+
+// 剪贴板截图：用户自己 PrtSc / Win+Shift+S，页面只负责把剪贴板里的图插进块
+async function readClipboardImage() {
+    try {
+        if (!navigator.clipboard || !navigator.clipboard.read) return null;
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+            const type = (item.types || []).find((value) => value.startsWith('image/'));
+            if (!type) continue;
+            const blob = await item.getType(type);
+            if (blob && blob.size > 0) return blob;
+        }
+    } catch (error) {
+        // 没授权 / 浏览器不支持：退回 Ctrl+V 粘贴事件，不打扰用户
+        console.warn('读取剪贴板失败，改用 Ctrl+V：', error);
+    }
+    return null;
+}
+
+function waitForClipboardPaste(timeoutMs = 20000) {
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = (blob) => {
+            if (done) return;
+            done = true;
+            document.removeEventListener('paste', onPaste, true);
+            window.clearTimeout(timer);
+            resolve(blob);
+        };
+        const onPaste = (event) => {
+            const image = Array.from((event.clipboardData && event.clipboardData.items) || [])
+                .filter((item) => item.kind === 'file' && String(item.type || '').startsWith('image/'))[0];
+            if (!image) return;
+            event.preventDefault();
+            finish(image.getAsFile());
+        };
+        const timer = window.setTimeout(() => finish(null), timeoutMs);
+        document.addEventListener('paste', onPaste, true);
+    });
+}
+
+async function prepareClipboardImage(blob) {
+    const maxWidth = 1600;
+    try {
+        const bitmap = await createImageBitmap(blob);
+        const scale = Math.min(1, maxWidth / bitmap.width);
+        if (scale >= 1 && blob.type === 'image/png' && blob.size <= 3 * 1024 * 1024) {
+            bitmap.close();
+            return new File([blob], 'clip.png', { type: 'image/png' });
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        bitmap.close();
+        const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+        if (!out) return new File([blob], 'clip.png', { type: 'image/png' });
+        return new File([out], 'clip.jpg', { type: 'image/jpeg' });
+    } catch (error) {
+        const suffix = String(blob.type || '').includes('jpeg') ? '.jpg' : '.png';
+        return new File([blob], `clip${suffix}`, { type: blob.type || 'image/png' });
+    }
+}
+
+async function insertClipboardShot(block) {
+    if (!currentTaskId || !block) return;
+    let blob = await readClipboardImage();
+    if (!blob) {
+        showToast('剪贴板里没有图片：先按 Win+Shift+S 截一张，再按 Ctrl+V 粘贴', 'info');
+        blob = await waitForClipboardPaste(25000);
+    }
+    if (!blob) {
+        showToast('没有拿到截图，已取消', 'error');
+        return;
+    }
+    try {
+        const file = await prepareClipboardImage(blob);
+        const form = new FormData();
+        form.append('file', file);
+        form.append('block_index', String(block.index));
+        form.append('replace', 'false');
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shot/upload`,
+            { method: 'POST', body: form }
+        );
+        await readResponse(response, '插入剪贴板截图失败');
+        showToast('剪贴板截图已插入', 'success');
+        await refreshNotesAfterShot();
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function deleteBlockImage(block) {
+    if (!currentTaskId) return;
+    const match = String(block.text || '').match(/frames\/([^)\s]+)/);
+    const name = match ? match[1] : '';
+    if (!name) return;
+    try {
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shot/${encodeURIComponent(name)}`,
+            { method: 'DELETE' }
+        );
+        await readResponse(response, '删除截图失败');
+        showToast('截图已删除', 'success');
+        await refreshNotesAfterShot();
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function revealShotFolder() {    if (!currentTaskId) return;
+    const button = byId('shotRevealBtn');
+    if (button) button.disabled = true;
+    try {
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots/reveal`,
+            { method: 'POST' }
+        );
+        await readResponse(response, '打开文件夹失败');
+    } catch (error) {
+        showToast(error.message, 'error');
+    } finally {
+        if (button) button.disabled = false;
+    }
+}
+
+function askTimelineMismatchConfirm(source) {
+    return new Promise((resolve) => {
+        const modal = byId('shotMismatchModal');
+        if (!modal) {
+            resolve(false);
+            return;
+        }
+        const body = byId('shotMismatchBody');
+        if (body) {
+            body.textContent = `这次选的视频时长和当前笔记对不上（${formatPageDuration(Number(source.duration) || 0)}），可能不是同一条。继续会把截图配到不匹配的段落上。`;
+        }
+        const finish = (value) => {
+            modal.hidden = true;
+            resolve(value);
+        };
+        byId('shotMismatchContinueBtn').onclick = () => finish(true);
+        byId('shotMismatchCancelBtn').onclick = () => finish(false);
+        modal.hidden = false;
+    });
+}
+
+async function downloadShotSource() {
+    if (!currentTaskId) return;
+    const quality = byId('shotQualitySelect').value;
+    const button = byId('shotDownloadBtn');
+    if (button) button.disabled = true;
+    try {
+        let response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots/source`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url: '', quality })
+            }
+        );
+        let data = null;
+        if (response.status === 409) {
+            const conflict = await response.json().catch(() => ({}));
+            if (conflict.code !== 'timeline_mismatch') throw new Error(conflict.detail || '切换素材源失败');
+            const confirmed = await askTimelineMismatchConfirm(conflict.source || {});
+            if (!confirmed) return;
+            response = await fetch(
+                `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots/source`,
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url: '', quality, confirm: true })
+                }
+            );
+        }
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.detail || '切换素材源失败');
+        }
+        data = await response.json();
+        shotPanelState = data;
+        renderShotPanel(data);
+        pollShotPanelUntilSettled(60, 5000);
+    } catch (error) {
+        showToast(error.message, 'error');
+        if (button) button.disabled = false;
+    }
+}
+
+async function uploadShotSource(file) {
+    if (!currentTaskId) return;
+    const quality = byId('shotQualitySelect').value || 'readable';
+    const button = byId('shotUploadBtn');
+    if (button) button.disabled = true;
+    try {
+        const form = new FormData();
+        form.append('file', file);
+        let response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots/source?quality=${encodeURIComponent(quality)}`,
+            { method: 'POST', body: form }
+        );
+        if (response.status === 409) {
+            const conflict = await response.json().catch(() => ({}));
+            if (conflict.code !== 'timeline_mismatch') throw new Error(conflict.detail || '上传素材源失败');
+            const confirmed = await askTimelineMismatchConfirm(conflict.source || {});
+            if (!confirmed) return;
+            form.append('confirm', 'true');
+            response = await fetch(
+                `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots/source?quality=${encodeURIComponent(quality)}&confirm=true`,
+                { method: 'POST', body: form }
+            );
+        }
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.detail || '上传素材源失败');
+        }
+        const data = await response.json();
+        shotPanelState = data;
+        renderShotPanel(data);
+        showToast(
+            data.baseline_created
+                ? '已上传本地视频；这是首次设置素材源，已把它记为时间轴基准'
+                : '已上传本地视频作为截图素材源',
+            'success'
+        );
+    } catch (error) {
+        showToast(error.message, 'error');
+    } finally {
+        if (button) button.disabled = false;
+    }
+}
+
+function pollShotPanelUntilSettled(maxTries = 60, delayMs = 5000) {
+    if (shotPanelPolling) return;
+    shotPanelPolling = true;
+    let tries = 0;
+    const tick = async () => {
+        tries += 1;
+        if (shotPanelTaskId !== currentTaskId) {
+            shotPanelPolling = false;
+            return;
+        }
+        try {
+            const response = await fetch(`${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots`);
+            if (!response.ok) {
+                shotPanelPolling = false;
+                return;
+            }
+            const data = await response.json();
+            shotPanelState = data;
+            renderShotPanel(data);
+            const state = (data.shot && data.shot.state) || 'off';
+            if (state === 'ready' || state === 'error' || state === 'paused') {
+                shotPanelPolling = false;
+                if (state === 'ready') enhanceNoteBlocks();
+                return;
+            }
+        } catch (error) {
+            // 忽略轮询错误，继续等下一次
+        }
+        if (tries < maxTries) {
+            window.setTimeout(tick, delayMs);
+        } else {
+            shotPanelPolling = false;
+        }
+    };
+    window.setTimeout(tick, delayMs);
+}
+
+async function changeShotQuality() {
+    const quality = byId('shotQualitySelect').value;
+    if (!currentTaskId || !shotPanelState) return;
+    const source = shotPanelState.shot.source || {};
+    if (source.kind !== 'url') return;
+    const state = (shotPanelState.shot && shotPanelState.shot.state) || '';
+    if (state === 'busy') {
+        // 暂停是安全的：半截文件保留，切回该档位会从断点续传
+        const confirmed = window.confirm(
+            '切换清晰度会暂停当前下载（已下载的进度会保留，切回这个清晰度时会继续下载）。确定切换吗？'
+        );
+        if (!confirmed) {
+            byId('shotQualitySelect').value = shotPanelState.shot.quality || 'readable';
+            return;
+        }
+    }
+    try {
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots/quality`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ quality })
+            }
+        );
+        await readResponse(response, '切换清晰度失败');
+        await refreshShotPanel();
+        pollShotPanelUntilSettled(240, 3000);
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function pauseShotDownload() {
+    if (!currentTaskId) return;
+    try {
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots/pause`,
+            { method: 'POST' }
+        );
+        await readResponse(response, '暂停下载失败');
+        await refreshShotPanel();
+        showToast('已暂停下载，进度已保留', 'success');
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function cleanupShotPreviews() {
+    if (!currentTaskId) return;
+    const shot = (shotPanelState && shotPanelState.shot) || {};
+    const oldFiles = Array.isArray(shot.old_files) ? shot.old_files : [];
+    if (!oldFiles.length) {
+        showToast('没有需要清理的旧预览文件', 'success');
+        return;
+    }
+    const kept = shotPanelState.media_path ? `，保留当前素材源 ${shotPanelState.media_path}` : '';
+    if (!window.confirm(`将删除 ${oldFiles.length} 个旧预览文件${kept}（不影响已插入的截图）？`)) {
+        return;
+    }
+    try {
+        const response = await fetch(
+            `${API_BASE}/task/${encodeURIComponent(currentTaskId)}/shots/old`,
+            { method: 'DELETE' }
+        );
+        const data = await readResponse(response, '清理旧预览失败');
+        const removed = Number(data.count ?? (Array.isArray(data.removed) ? data.removed.length : 0));
+        showToast(removed ? `已清理 ${removed} 个旧预览文件` : '没有需要清理的旧预览文件', 'success');
+        await refreshShotPanel();
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
 function renderMarkdown(markdown) {
     const { markdown: protectedMarkdown, segments } = extractMathSegments(markdown);
     return restoreMathSegments(renderMarkdownBase(protectedMarkdown), segments);
@@ -3532,7 +4497,8 @@ async function downloadSummary() {
 }
 
 function toggleImageLayout() {
-    byId('imageLayoutSelect').hidden = byId('formatSelect').value !== 'png';
+    const format = byId('formatSelect').value;
+    byId('imageLayoutSelect').hidden = format !== 'png';
 }
 
 async function copyFullNote() {

@@ -16,6 +16,7 @@ from .transcript import (
     format_timestamp,
     merge_segment_lines,
     segments_to_prompt,
+    transcript_source_label,
 )
 
 
@@ -2259,7 +2260,9 @@ class LLMSummarizer:
         duration = metadata.get("duration_text") or "未知"
         view_count = metadata.get("view_count") or 0
         like_count = metadata.get("like_count") or 0
-        source_label = metadata.get("transcript_source") or "语音转写"
+        source_label = (
+            transcript_source_label(metadata.get("transcript_source")) or "语音转写"
+        )
         if style == "concise":
             task = (
                 "写一份精炼的 Markdown 摘要，说明视频谈了什么、作者的主要观点，"
@@ -2298,7 +2301,7 @@ class LLMSummarizer:
 时长：{duration}
 播放：{view_count}
 点赞：{like_count}
-文字来源：{source_label}
+转写源：{source_label}
 {brief_block}
 以准确理解语境和作者立场为先。{metadata_hint}时间点只能取自材料。{coverage_hint}{timestamp_hint}可在上下文支持时直接修正明显的口误、
 笔误或转写错误；只有歧义会影响结论且无法可靠判断时，才在正文采用最可能的解释，并在文末用
