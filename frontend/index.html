@@ -10,7 +10,7 @@
     <title>VideoToNo - 本地视频笔记</title>
     <link rel="icon" href="/favicon.ico">
     <script src="theme-bootstrap.js"></script>
-    <link rel="stylesheet" href="style.css?v=20261211-15">
+    <link rel="stylesheet" href="style.css?v=20261214-1">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
     <script src="vendor/marked-18.0.9.umd.js"></script>
     <script src="vendor/dompurify-3.4.13.min.js"></script>
@@ -365,8 +365,10 @@
                     <span class="section-kicker">历史</span>
                     <h3 id="recentTasksTitle">最近任务</h3>
                 </div>
-                <button id="refreshRecentTasksBtn" class="button ghost compact-button" type="button">刷新</button>
+                <div class="recent-heading-actions">
+                    <button id="refreshRecentTasksBtn" class="button ghost compact-button" type="button">刷新</button>
                     <button id="cleanupRecentTasksBtn" class="button ghost compact-button" type="button">清理</button>
+                </div>
             </div>
             <div id="recentCleanupBar" class="recent-cleanup-bar" hidden>
                 <label class="recent-cleanup-all"><input id="recentSelectAll" type="checkbox"> 全选</label>
@@ -466,18 +468,21 @@
                 </div>
                 <div id="shotSourceWarning" class="shot-warning" hidden></div>
                 <div class="shot-panel-row shot-panel-controls">
-                    <label class="shot-quality-label" for="shotQualitySelect">清晰度
+                    <label class="shot-quality-label" for="shotQualitySelect">
+                        <span>清晰度</span>
                         <select id="shotQualitySelect" disabled>
                             <option value="preview">低清预览（480P 及以下）</option>
                             <option value="readable">清晰可读（720P）</option>
                             <option value="sharp">高清截图（1080P 及以上）</option>
                         </select>
                     </label>
+                </div>
+                <div class="shot-panel-row shot-panel-actions">
                     <button id="shotDownloadBtn" class="button ghost small" type="button">重新下载</button>
                     <button id="shotPauseBtn" class="button ghost small" type="button" hidden>暂停下载</button>
                     <button id="shotUploadBtn" class="button ghost small" type="button">本地上传</button>
                     <input id="shotUploadInput" type="file" accept="video/*" hidden>
-    <input id="blockImageInput" type="file" accept="image/*" hidden>
+                    <input id="blockImageInput" type="file" accept="image/*" hidden>
                     <button id="shotCleanupBtn" class="button ghost small" type="button">清理旧预览</button>
                     <button id="shotRevealBtn" class="button ghost small" type="button" title="在资源管理器中定位素材视频">打开文件夹</button>
                 </div>

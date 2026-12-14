@@ -566,6 +566,7 @@ input[type="checkbox"] {
 .output-mode-hint { margin: 11px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 
 .recent-heading { margin-bottom: 12px; }
+.recent-heading-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .compact-button { min-height: 32px; padding: 5px 10px; font-size: 12px; }
 .recent-task-list {
     max-height: min(360px, 45vh);
@@ -574,9 +575,11 @@ input[type="checkbox"] {
     scrollbar-gutter: stable;
     border-top: 1px solid var(--border);
 }
-.recent-task-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-bottom: 1px solid var(--border); }
+/* 用 flex 而不是两列 grid：清理模式会多出一个复选框，三列塞进两列网格时整行会错位 */
+.recent-task-row { display: flex; align-items: stretch; border-bottom: 1px solid var(--border); }
 .recent-task-item {
-    width: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
     min-height: 54px;
     padding: 10px 2px;
     display: grid;
@@ -952,21 +955,34 @@ input[type="checkbox"] {
     padding: 6px 10px;
 }
 .shot-panel-controls {
-    gap: 8px;
+    margin-top: 12px;
 }
 .shot-quality-label {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 10px;
     font-size: 0.84rem;
     color: #475569;
+    white-space: nowrap;
 }
 .shot-quality-label select {
+    flex: 0 1 280px;
     font-size: 0.84rem;
-    padding: 4px 6px;
+    padding: 5px 8px;
 }
 .shot-quality-label select:disabled {
     opacity: 0.6;
+}
+/* 操作按钮单独一行、等宽铺开：和清晰度挤在一行时，下拉被压到「清晰度」换行 */
+.shot-panel-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+}
+.shot-panel-actions .button {
+    justify-content: center;
+    min-height: 34px;
 }
 .shot-hint {
     margin: 10px 0 0;
@@ -1043,6 +1059,7 @@ input[type="checkbox"] {
 .recent-cleanup-count { margin-left: auto; }
 .recent-task-row.selected { background: var(--red-soft, rgba(220, 38, 38, 0.06)); }
 .recent-task-checkbox {
+    flex: 0 0 auto;
     width: 18px;
     height: 18px;
     margin: 0 10px 0 2px;
