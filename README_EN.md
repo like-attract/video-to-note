@@ -208,15 +208,19 @@ Edit `C:\Users\<you>\.workbuddy-ai\mcp.json` (older builds may use `C:\Users\<yo
 {
   "mcpServers": {
     "video-to-note": {
-      "type": "sse",
-      "url": "http://127.0.0.1:8000/mcp/sse",
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp",
       "description": "VideoToNo local video-notes service"
     }
   }
 }
 ```
 
+`http` means **Streamable HTTP**, the standard remote transport since MCP 2025-03-26 — DSH, recent Codex builds and Claude Code only implement it (plus stdio). Clients spell the `type` field differently (`http` / `streamableHttp` / omit it and let the client decide), so try another spelling if the connection is refused.
+
 After saving, open WorkBuddy's **Connectors** page: `video-to-note` shows up under the custom-connector entry in the top-right corner, and you must click **Trust** once before it actually loads. Then ask "use video-to-note to transcribe this video". If the port is not 8000, use the real one — the in-app **Connect an agent (MCP)** card's **Copy JSON config** button generates exactly this block (minus `description`).
+
+> Older clients that do not support Streamable HTTP keep using `"type": "sse"` with `http://127.0.0.1:8000/mcp/sse`. Both addresses are served at the same time with the same tools.
 
 > MCP talks to a service that is **already running**, so start VideoToNo first for this route; the Skill route starts it for you. Either way tasks run on this machine and land in the same `workspace/`.
 
@@ -225,7 +229,7 @@ WorkBuddy brings its own model, so the easiest pattern is the one above: let it 
 ### Cherry Studio (alternative; no local Python needed)
 
 1. Start VideoToNo, then open Cherry Studio **Settings → MCP Servers → Add**;
-2. Choose **Server-Sent Events (SSE)** and enter:
+2. Recent builds: choose **Streamable HTTP** and enter `http://127.0.0.1:8000/mcp`. Builds that only offer SSE: choose **Server-Sent Events (SSE)** and enter:
 
 ```text
 http://127.0.0.1:8000/mcp/sse

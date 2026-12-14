@@ -204,18 +204,32 @@ async function loadAppVersion() {
             byId('appVersion').textContent = `v${data.version}${port}`;
         }
         applyUploadLimit(data.max_upload_mb, data.max_subtitle_mb);
-        applyMcpAccess(data.dependencies?.mcp_sse);
+        applyMcpAccess(data.dependencies?.mcp_sse, data.dependencies?.mcp_streamable);
     } catch {
         // 保留 HTML 中的构建版本，服务短暂未就绪不影响页面使用。
         applyUploadLimit(null, null);
     }
 }
 
+function mcpStreamableUrl() {
+    return `${location.origin}/mcp`;
+}
+
 function mcpSseUrl() {
     return `${location.origin}/mcp/sse`;
 }
 
+// 默认给 Streamable HTTP：新客户端（DSH / 新版 Codex / Claude Code）只认它。
+// type 字段没有统一叫法，http 与 streamableHttp 都见过，卡片里也提示了这一点。
 function mcpJsonConfig() {
+    return JSON.stringify(
+        { mcpServers: { "video-to-note": { type: "http", url: mcpStreamableUrl() } } },
+        null,
+        2
+    );
+}
+
+function mcpSseJsonConfig() {
     return JSON.stringify(
         { mcpServers: { "video-to-note": { type: "sse", url: mcpSseUrl() } } },
         null,
@@ -223,17 +237,21 @@ function mcpJsonConfig() {
     );
 }
 
-// 只有后端明确说 mcp 没挂上才提示"连不通"；老后端没这个字段时按可用显示。
-function applyMcpAccess(mcpSse) {
-    const url = byId('mcpSseUrl');
-    if (url) url.textContent = mcpSseUrl();
+// 只有后端明确说两套传输都没挂上才提示"连不通"；老后端没有这两个字段时按可用显示。
+function applyMcpAccess(mcpSse, mcpStreamable) {
+    const streamable = byId('mcpStreamableUrl');
+    if (streamable) streamable.textContent = mcpStreamableUrl();
+    const sse = byId('mcpSseUrl');
+    if (sse) sse.textContent = mcpSseUrl();
+    const known = mcpSse !== undefined || mcpStreamable !== undefined;
+    const available = mcpStreamable === true || mcpSse === true || !known;
     const unavailable = byId('mcpUnavailable');
-    if (unavailable) unavailable.hidden = mcpSse !== false;
+    if (unavailable) unavailable.hidden = available;
     // 芯片和提示条都要等后端确认 MCP 真挂上了才出现，否则等于承诺一个连不通的地址
     const chip = byId('mcpStatusChip');
-    if (chip) chip.hidden = mcpSse !== true;
+    if (chip) chip.hidden = !available;
     const hint = byId('mcpHint');
-    if (hint) hint.hidden = !(mcpSse === true && !prefs.ui.mcp_hint_seen);
+    if (hint) hint.hidden = !(available && !prefs.ui.mcp_hint_seen);
 }
 
 function revealMcpAccess() {
@@ -360,9 +378,14 @@ bindListener('recentSelectAll', 'change', (event) => {
     bindListener('modelAutoBtn', 'click', startAutoModelDownload);
     bindListener('modelCancelBtn', 'click', cancelModelDownloadDialog);
     bindListener('whisperModel', 'change', showUncachedModelHint);
-    bindListener('copyMcpUrlBtn', 'click', () => copyTextToClipboard(mcpSseUrl(), 'MCP 地址已复制'));
+    bindListener('copyMcpUrlBtn', 'click', () =>
+        copyTextToClipboard(mcpStreamableUrl(), 'MCP 地址已复制（Streamable HTTP）'));
     bindListener('copyMcpConfigBtn', 'click', () =>
         copyTextToClipboard(mcpJsonConfig(), 'MCP 配置已复制，到客户端粘贴导入即可'));
+    bindListener('copyMcpSseUrlBtn', 'click', () =>
+        copyTextToClipboard(mcpSseUrl(), '旧版 SSE 地址已复制'));
+    bindListener('copyMcpSseConfigBtn', 'click', () =>
+        copyTextToClipboard(mcpSseJsonConfig(), 'SSE 配置已复制（给旧客户端用）'));
     bindListener('mcpStatusChip', 'click', revealMcpAccess);
     bindListener('mcpHintGoBtn', 'click', revealMcpAccess);
     bindListener('mcpHintDismissBtn', 'click', dismissMcpHint);

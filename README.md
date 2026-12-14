@@ -208,15 +208,19 @@ C:\Users\<用户名>\.workbuddy-ai\skills\video-to-note\
 {
   "mcpServers": {
     "video-to-note": {
-      "type": "sse",
-      "url": "http://127.0.0.1:8000/mcp/sse",
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp",
       "description": "VideoToNo 本地视频笔记服务"
     }
   }
 }
 ```
 
+`http` 是 **Streamable HTTP**（MCP 2025-03-26 起的标准远程传输），DSH、新版 Codex、Claude Code 这类客户端只认它和 stdio。`type` 字段各家叫法不同（`http` / `streamableHttp` / 留空让客户端自己判断），填了连不上就换一种写法。
+
 保存后打开 WorkBuddy 的「连接器」页，右上角「自定义连接器」里会看到 `video-to-note`，点一次**「信任」**才会真正加载（不点信任不会生效）。之后直接说「用 video-to-note 把这个视频转成文字稿」即可。端口不是 8000 就填实际端口——界面「让 agent 接入（MCP）」卡片里的「复制 JSON 配置」按钮生成的就是这段，只是少了 `description`。
+
+> 老客户端（还没支持 Streamable HTTP 的）继续用 `"type": "sse"` + `http://127.0.0.1:8000/mcp/sse`。两条地址同时可用，工具完全相同。
 
 > MCP 连的是「已经在跑的服务」，所以这条路要先把 VideoToNo 打开；Skill 那条路会自己把服务拉起来。两条路跑的任务都在本机，产物进同一个 `workspace/`。
 
@@ -225,7 +229,7 @@ WorkBuddy 自带模型，所以最省事的用法和上面一致：让它走 `tr
 ### Cherry Studio（备选，无需本机 Python）
 
 1. 启动 VideoToNo 后，打开 Cherry Studio「设置 → MCP 服务器 → 添加」；
-2. 类型选择 **Server-Sent Events (SSE)**，URL 填：
+2. 新版 Cherry Studio 选 **Streamable HTTP**，URL 填 `http://127.0.0.1:8000/mcp`；只提供 SSE 选项的旧版选 **Server-Sent Events (SSE)**，URL 填：
 
 ```text
 http://127.0.0.1:8000/mcp/sse
