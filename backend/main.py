@@ -18,6 +18,7 @@ import urllib.request
 import uuid
 import zipfile
 from collections import deque
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -30,6 +31,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import BaseRoute, Match
 
 
 # 自己的前端资源不能让操作系统决定类型：Windows 上 mimetypes 先读注册表
@@ -189,7 +191,29 @@ NOTE_IMAGE_REF_RE = re.compile(
     rf"(!\[[^\]]*\]\()(?:\./)?(?:{FRAMES_DIR_NAME}|images)/([^)]+)\)"
 )
 
-app = FastAPI(title="VideoToNo API", version="1.5.0")
+# Streamable HTTP 的会话管理器，在文件末尾挂载 /mcp 时填充。它必须在主应用的
+# lifespan 里启动：Starlette 的 Mount 不执行被挂载子应用的 lifespan，不启动的话
+# 每个请求都会以 "Task group is not initialized" 失败。这里用模块级变量而不是
+# 直接 import，是因为 MCP 的挂载发生在文件末尾（避免缺 mcp 依赖时整个服务起不来）。
+MCP_STREAMABLE_MANAGER: Any = None
+_MCP_STREAMABLE_STARTED = False
+
+
+@asynccontextmanager
+async def app_lifespan(_: FastAPI):
+    global _MCP_STREAMABLE_STARTED
+    manager = MCP_STREAMABLE_MANAGER
+    # 同一个 manager 的 run() 只能进一次（SDK 内部有 _has_started 断言），
+    # 测试里反复进出 lifespan 时按"已启动"直接放行。
+    if manager is None or _MCP_STREAMABLE_STARTED:
+        yield
+        return
+    _MCP_STREAMABLE_STARTED = True
+    async with manager.run():
+        yield
+
+
+app = FastAPI(title="VideoToNo API", version="1.5.0", lifespan=app_lifespan)
 
 
 def is_loopback_client(host: str | None) -> bool:
@@ -2879,8 +2903,10 @@ async def health_check() -> dict[str, Any]:
             "yt_dlp": importlib.util.find_spec("yt_dlp") is not None,
             "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,
             "openai": importlib.util.find_spec("openai") is not None,
-            # MCP 的 SSE 端点是否真的挂上了（缺 mcp 依赖时前端要说"不通"而不是给个死地址）
+            # MCP 的两条 HTTP 传输是否真的挂上了（缺 mcp 依赖时前端要说"不通"而不是给个死地址）
+            # mcp_sse 是 1.4.1 起的旧字段，前端与老客户端还在读，不要删
             "mcp_sse": MCP_SSE_ENABLED,
+            "mcp_streamable": MCP_STREAMABLE_ENABLED,
         },
     }
 
@@ -4693,14 +4719,57 @@ def restore_tasks_from_workspace() -> None:
 restore_tasks_from_workspace()
 
 
-# MCP 端点：SSE 传输（/mcp/sse，供 Cherry Studio 等 MCP 客户端接入）
+class ExactPathMount(BaseRoute):
+    """把精确路径上的请求原样交给一个子 ASGI 应用，不做前缀匹配。
+
+    `/mcp` 下同时挂两套 MCP 传输：Streamable HTTP 占 `/mcp` 本身，旧 SSE 占
+    `/mcp/sse`。Starlette 的 `Mount` 是前缀匹配，且子应用回了 404 之后**不会回落到
+    下一条路由**——谁先挂上去谁就吃掉 `/mcp` 下的所有路径。所以 Streamable 这条只认
+    精确路径（`/mcp` 与 `/mcp/`），其余路径照旧交给 `Mount("/mcp", sse_app)`。
+
+    `inner_path` 是把 scope 里的 path 改成子应用认的那条：FastMCP 的 Streamable 子应用
+    内部路由仍是 `/mcp`（`streamable_http_path` 默认值），而 `/mcp/` 这条带尾斜杠的
+    请求不改写就会撞上子应用的重定向，POST 被 307 掉。
+    """
+
+    def __init__(self, path: str, app: Any, inner_path: str) -> None:
+        self.path = path
+        self.app = app
+        self.inner_path = inner_path
+
+    def matches(self, scope: Any) -> tuple[Any, dict[str, Any]]:
+        if scope["type"] != "http":
+            return Match.NONE, {}
+        if scope["path"] not in {self.path, f"{self.path}/"}:
+            return Match.NONE, {}
+        return Match.FULL, {"path": self.inner_path}
+
+    async def handle(self, scope: Any, receive: Any, send: Any) -> None:
+        await self.app(scope, receive, send)
+
+
+# MCP 端点：三种传输并存（stdio 见 backend/mcp_server.py 的 main()）
+# - Streamable HTTP 挂 /mcp：MCP 2025-03-26 起的标准远程传输，新客户端只认它
+# - SSE 挂 /mcp/sse：旧传输（协议里已降级为 legacy），留给 Cherry Studio 等老客户端
 MCP_SSE_ENABLED = False
+MCP_STREAMABLE_ENABLED = False
 try:
-    from .mcp_server import use_in_process_backend, mcp as mcp_app
+    from .mcp_server import (
+        build_streamable_app,
+        mcp as mcp_app,
+        streamable_session_manager,
+        use_in_process_backend,
+    )
     # 同进程调用端点函数：HTTP 自调会被 SSE 长连接阻塞（自调死锁）
     use_in_process_backend()
+    # 顺序有意义：Mount 是前缀匹配，`/mcp/` 会先被它吃掉（精确的 `/mcp` 只是
+    # 部分匹配，会落到后面那条），所以精确路径这条必须先挂。
+    # 子应用的 lifespan 不会被 Mount 执行，manager 交出去给 app_lifespan 启动
+    app.router.routes.append(ExactPathMount("/mcp", build_streamable_app(), "/mcp"))
     app.mount("/mcp", mcp_app.sse_app())
     MCP_SSE_ENABLED = True
+    MCP_STREAMABLE_MANAGER = streamable_session_manager()
+    MCP_STREAMABLE_ENABLED = True
 except ImportError:
     # mcp 依赖未安装时跳过，不影响主服务
     pass

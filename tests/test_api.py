@@ -130,11 +130,13 @@ def test_health_and_frontend_are_served() -> None:
     assert health.json()["version"] == launcher.VERSION
     assert health.json()["service"] == "VideoToNo"
     assert health.json()["mode"] == "dev"  # 测试进程非打包；打包版应报 portable
-    # 前端 MCP 卡片靠这个字段决定"给地址"还是"说本机没装依赖"
+    # 前端 MCP 卡片靠这两个字段决定"给哪个地址"和"说本机没装依赖"
     assert health.json()["dependencies"]["mcp_sse"] is True
+    assert health.json()["dependencies"]["mcp_streamable"] is True
     page = client.get("/")
     assert page.status_code == 200
     assert "VideoToNo" in page.text
+    assert 'id="mcpStreamableUrl"' in page.text
     assert 'id="mcpSseUrl"' in page.text
     assert 'id="mcpStatusChip" class="mcp-chip" type="button" hidden' in page.text
     assert 'id="mcpHint" class="hint-bar info" hidden' in page.text
