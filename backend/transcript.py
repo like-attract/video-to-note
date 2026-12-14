@@ -8,6 +8,43 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 
+TRANSCRIPT_SOURCE_LEVELS: dict[str, int] = {
+    "subtitle_import": 1,
+    "platform_subtitle": 2,
+    "platform_auto_caption": 3,
+    "bilibili_ai_subtitle": 3,
+    "paraformer": 4,
+    "whisper": 4,
+    "asr": 4,
+}
+
+TRANSCRIPT_SOURCE_LABELS: dict[str, str] = {
+    "subtitle_import": "导入字幕",
+    "platform_subtitle": "平台字幕",
+    "platform_auto_caption": "AI字幕",
+    "bilibili_ai_subtitle": "AI字幕",
+    "bilibili_multi_page": "平台字幕",
+    "paraformer": "音频ASR",
+    "whisper": "音频ASR",
+    "asr": "音频ASR",
+}
+
+
+def transcript_source_level(source: str | None) -> int:
+    return TRANSCRIPT_SOURCE_LEVELS.get(str(source or ""), 0)
+
+
+def transcript_source_label(source: str | None) -> str:
+    """把内部 source 代码翻译成界面/笔记里用的人话标签。"""
+    raw = str(source or "")
+    return TRANSCRIPT_SOURCE_LABELS.get(raw, raw or "未知")
+
+
+def cached_source_below_preference(source: str | None, requested_level: int) -> bool:
+    """缓存转录的来源等级是否低于本次所选起点（低于就必须作废缓存重跑）。"""
+    return transcript_source_level(source) < int(requested_level or 0)
+
+
 @dataclass(frozen=True)
 class TranscriptSegment:
     start: float

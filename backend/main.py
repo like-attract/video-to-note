@@ -64,10 +64,11 @@ class NoCacheStaticFiles(StaticFiles):
         else:
             response.headers["Cache-Control"] = "no-cache"
         return response
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 from . import paraformer_asr, secret_box
 from . import asr_process
+from . import online_asr
 from . import update_check
 from .config_store import BiliCredentialsUnavailable, LLM_KEYS_FILE, ConfigStore
 from .llm_summarizer import (
@@ -81,6 +82,7 @@ from .llm_summarizer import (
 )
 from .bili_login import BiliLoginManager
 from .douyin_login import DouyinLoginManager
+from . import notes_edit
 from .transcript import (
     TranscriptSegment,
     format_timestamp,
@@ -88,9 +90,12 @@ from .transcript import (
     segments_to_prompt,
     segments_to_srt,
     transcript_quality,
+    transcript_source_label,
+    cached_source_below_preference,
 )
 from .video_processor import (
     FRAMES_DIR_NAME,
+    SHOT_QUALITY_MIN_HEIGHTS,
     VideoProcessor,
     VideoSource,
     bilibili_page_url,
@@ -181,10 +186,10 @@ SECRET_ECHO_PATTERN = re.compile(
 # 1.4.1 之前笔记里写的是 ./images/，而磁盘上一直是 frames/；两种都要认，
 # 否则历史任务的笔记重新导出时仍然带不回截图。
 NOTE_IMAGE_REF_RE = re.compile(
-    rf"(!\[[^\]]*\]\()\./(?:{FRAMES_DIR_NAME}|images)/([^)]+)\)"
+    rf"(!\[[^\]]*\]\()(?:\./)?(?:{FRAMES_DIR_NAME}|images)/([^)]+)\)"
 )
 
-app = FastAPI(title="VideoToNo API", version="1.4.8")
+app = FastAPI(title="VideoToNo API", version="1.5.0")
 
 
 def is_loopback_client(host: str | None) -> bool:
@@ -360,18 +365,59 @@ async def run_transcription(
     title: str | None,
     cancel_event: Any,
     progress_callback: Any = None,
+    asr_config: "AsrConfig | None" = None,
 ) -> dict:
     """转写入口：打包版交给工人子进程，源码版在原进程里跑。
 
     CTranslate2 / sherpa-onnx 在打包环境里出过一次访问违例（崩的是整个进程，
     托盘和界面一起没，日志一个字都没留下），所以正式产物里的转写必须死在外头。
+
+    在线转写只有网络调用，不涉及会带走整个进程的那两个 native 库，所以留在主
+    进程里跑——顺带让密钥不必经过工人进程的管道。
     """
+    if asr_config is not None and online_asr.is_online_provider(asr_config.provider):
+        return await run_online_transcription(
+            media_path, asr_config, cancel_event, progress_callback
+        )
     if asr_process.use_child_process():
         return await asr_process.run_in_child(
             media_path, model_name, use_gpu, title, cancel_event, progress_callback
         )
     return await run_transcription_local(
         media_path, model_name, use_gpu, title, cancel_event, progress_callback
+    )
+
+
+async def run_online_transcription(
+    media_path: Path,
+    asr_config: "AsrConfig",
+    cancel_event: Any,
+    progress_callback: Any = None,
+) -> dict:
+    """在线转写：页面里填的 Key 优先，否则按接口地址取本机加密存的那份。"""
+    provider = (asr_config.provider or "").strip().lower()
+    base_url = online_asr.normalize_base_url(provider, asr_config.base_url)
+    api_key = (asr_config.api_key or "").strip()
+    if not api_key:
+        resolved = config_store.resolve_stored_key(base_url=base_url)
+        api_key = str(resolved.get("api_key") or "")
+        if not api_key:
+            reason = str(resolved.get("reason") or "")
+            hint = (
+                "本机存的那份解不开，请重新填写"
+                if reason in {"decrypt_failed", "corrupt_keys_file"}
+                else "请在识别设置里填写，或先保存到本机"
+            )
+            raise RuntimeError(f"在线转写没有可用的 API Key：{hint}")
+    return await online_asr.transcribe(
+        media_path,
+        provider=provider,
+        base_url=base_url,
+        model=asr_config.model,
+        api_key=api_key,
+        work_dir=media_path.parent,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
     )
 
 
@@ -461,6 +507,10 @@ bili_login_manager = BiliLoginManager(
 douyin_login_manager = DouyinLoginManager(WORKSPACE_DIR)
 tasks: dict[str, dict[str, Any]] = {}
 running_jobs: dict[str, asyncio.Task[None]] = {}
+# 截图素材源下载的取消开关与后台任务：暂停、切换清晰度都靠它终止当前这一次下载，
+# 已下载的半截文件（.part）留在任务目录，切回同一档位时走 Range 续传。
+shot_download_stops: dict[str, threading.Event] = {}
+shot_download_jobs: dict[str, asyncio.Task[None]] = {}
 task_slots = asyncio.Semaphore(MAX_CONCURRENT_TASKS)
 
 
@@ -522,6 +572,37 @@ class LLMConfig(BaseModel):
     custom_model_name: str | None = None
 
 
+class AsrConfig(BaseModel):
+    """在线转写设置；provider 为空表示仍然用本机模型。
+
+    api_key 只在这次请求里用：页面填的那份不落盘，留空则由后端按接口地址取本机
+    加密保存的那份。
+    """
+
+    provider: str = ""
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+
+
+SOURCE_LEVELS: dict[str, int] = {
+    "auto": 0,
+    "up_subtitle": 1,
+    "platform_subtitle": 2,
+    "ai_subtitle": 3,
+    "asr": 4,
+}
+
+
+def source_preference_level(
+    preference: str | None, prefer_subtitles: bool = True
+) -> int:
+    """把前端枚举归一成等级；旧的 prefer_subtitles=False 等价「音频 ASR」。"""
+    if preference in SOURCE_LEVELS:
+        return SOURCE_LEVELS[preference]
+    return 0 if prefer_subtitles else 4
+
+
 class SummarizeRequest(BaseModel):
     video_url: str = ""
     upload_task_id: str | None = None
@@ -534,15 +615,57 @@ class SummarizeRequest(BaseModel):
     summary_style: Literal["detailed", "faithful", "concise"] = "detailed"
     reasoning_effort: Literal["auto", "off", "high", "max"] = "auto"
     prefer_subtitles: bool = True
+    # 转写起点四档（见修改方案 2.3）：auto 全链 / up_subtitle 导入字幕 /
+    # platform_subtitle 平台字幕 / ai_subtitle AI字幕 / asr 音频ASR。
+    # None = 旧客户端，按 prefer_subtitles 推导；本字段必须 Optional，否则缺省 422。
+    source_preference: (
+        Literal["auto", "up_subtitle", "platform_subtitle", "ai_subtitle", "asr"] | None
+    ) = None
+    # 截图三档（互斥）：off 不抽帧；interval 旧行为（每 N 秒一张附文末）；
+    # locate 生成时只准备素材源，等用户点正文块的按钮再抽帧（见修改方案 第 4 节）
+    screenshot_mode: Literal["off", "locate", "interval"] = "off"
+    screenshot_quality: Literal["preview", "readable", "sharp"] = "readable"
+    # 兼容 1.4.8 客户端：只给 include_screenshots 时按「勾了=定时截图」映射，
+    # 见 SummarizeRequest._migrate_legacy_screenshot 与 _effective_screenshot_mode
     include_screenshots: bool = False
-    screenshot_interval: int = Field(default=30, ge=5, le=300)
+    # 仅 interval 档使用；其余两档缺省为 None，不能因为缺省值撞 422
+    screenshot_interval: int | None = Field(default=None, ge=5, le=300)
+    # 定时截图是否附在笔记末尾（图廊）。1.4.8 默认勾选；用户反馈"没点定位却一堆图"后
+    # 改成可关，关掉时截图只落盘在任务目录 frames/ 里。
+    attach_gallery: bool = True
     whisper_model: str = "base"
     use_gpu: bool = False
+    asr_config: AsrConfig = Field(default_factory=AsrConfig)
     # B 站分 P 显式选择（页码从 1 起）；None/空 = 按 URL ?p=N 规则（缺省全部）
     bilibili_pages: list[int] | None = None
     bilibili_cookie: BilibiliCookie | None = None
     douyin_cookie: DouyinCookie | None = None
     llm_config: LLMConfig
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_screenshot(cls, data):
+        """1.4.8 只发 include_screenshots：勾了按「定时截图」继续，没勾就是「不启用」。
+
+        老 task.json 重跑也走这条：否则老任务重新提交会静默丢掉截图。
+        显式带了 screenshot_mode 的请求一律以它为准。
+        """
+        if not isinstance(data, dict):
+            return data
+        if data.get("screenshot_mode"):
+            return data
+        migrated = dict(data)
+        migrated["screenshot_mode"] = "interval" if data.get("include_screenshots") else "off"
+        return migrated
+
+    def _effective_screenshot_mode(self) -> str:
+        return self.screenshot_mode
+
+    def _effective_screenshot_interval(self) -> int:
+        """interval 档没给间隔就用 30（旧默认值），其余档返回 0 且不会被用到。"""
+        if self.screenshot_interval:
+            return int(self.screenshot_interval)
+        return 30
 
 
 class TranscribeRequest(BaseModel):
@@ -553,8 +676,12 @@ class TranscribeRequest(BaseModel):
     resume_task_id: str | None = None
     processing_mode: Literal["reuse", "restart"] = "reuse"
     prefer_subtitles: bool = True
+    source_preference: (
+        Literal["auto", "up_subtitle", "platform_subtitle", "ai_subtitle", "asr"] | None
+    ) = None
     whisper_model: str = "base"
     use_gpu: bool = False
+    asr_config: AsrConfig = Field(default_factory=AsrConfig)
     # B 站分 P 显式选择（页码从 1 起）；None/空 = 按 URL ?p=N 规则（缺省全部）
     bilibili_pages: list[int] | None = None
     bilibili_cookie: BilibiliCookie | None = None
@@ -861,10 +988,65 @@ def write_task_manifest(
         "reused_task_id": reused_task_id,
         # 分 P 勾选随任务落盘：同一视频重新处理时，/bili-pages 用它预勾上次的范围
         "bilibili_pages": getattr(request, "bilibili_pages", None),
+        # 四个截图字段随清单落盘：历史任务重新下载 Word / 取图时能还原当时的设置
+        "screenshot_mode": request.screenshot_mode,
+        "screenshot_quality": request.screenshot_quality,
+        "screenshot_interval_used": request._effective_screenshot_interval(),
+        "screenshot_count": int(tasks.get(task_id, {}).get("screenshot_count") or 0),
     }
     (task_directory(task_id) / "task.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
+
+# 定位档取帧的密度：相邻取帧至少隔 4 秒，整片最多 120 张（课程视频够用，
+# 又不至于把 3 小时的课变成几百张小图塞进多模态模型）。
+LOCATE_MIN_GAP_SECONDS = 4.0
+LOCATE_MAX_SHOTS = 120
+
+
+def locate_moments(
+    segments: list[Any],
+    min_gap: float = LOCATE_MIN_GAP_SECONDS,
+    max_shots: int = LOCATE_MAX_SHOTS,
+) -> list[float]:
+    """把转写分段折算成"该截哪几秒"：每段起点、去掉过密的、封顶。"""
+    moments: list[float] = []
+    for segment in segments:
+        try:
+            start = float(getattr(segment, "start", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if not moments or start - moments[-1] >= min_gap:
+            moments.append(start)
+        if len(moments) >= max_shots:
+            break
+    return moments
+
+
+def update_screenshot_manifest(
+    task_id: str,
+    *,
+    mode: str,
+    quality: str,
+    interval_used: int,
+    count: int,
+) -> None:
+    """截图落盘后回填生效档位、实际间隔与张数（提交时还拿不到张数）。
+
+    写 shot_state.json 而不是 task.json：清单是全量重写、运行时是高频读改写，
+    两个都往 task.json 里塞就会互相覆盖。
+    """
+    state = read_shot_state(task_id)
+    state.update(
+        {
+            "mode": mode,
+            "quality": quality,
+            "interval": int(interval_used),
+            "frame_count": int(count),
+        }
+    )
+    write_shot_state(task_id, state)
 
 
 def write_upload_manifest(task_id: str, filename: str) -> None:
@@ -903,7 +1085,11 @@ async def start_transcribe(request: TranscribeRequest) -> dict[str, str | None]:
 async def submit_video_task(
     request: SummarizeRequest, origin: str
 ) -> dict[str, str | None]:
-    if request.whisper_model not in ASR_MODELS:
+    provider = (request.asr_config.provider or "").strip().lower()
+    if provider:
+        if provider not in online_asr.PROVIDERS:
+            raise HTTPException(status_code=422, detail="不支持的在线转写服务")
+    elif request.whisper_model not in ASR_MODELS:
         raise HTTPException(status_code=422, detail="不支持的转写模型")
     uploaded_task = None
     if request.upload_task_id:
@@ -940,7 +1126,7 @@ async def submit_video_task(
         if uploaded_task.get("subtitle_import"):
             tasks[task_id]["subtitle_import"] = True
             # 字幕导入没有媒体可抽帧：勾选状态在这里就否掉，别留到第 5 步再报"没有视频"
-            request.include_screenshots = False
+            request.screenshot_mode = "off"
     else:
         if request.video_url:
             try:
@@ -954,6 +1140,8 @@ async def submit_video_task(
 
     tasks[task_id]["resume_task_id"] = reused_task_id
     tasks[task_id]["output"] = request.output
+    tasks[task_id]["screenshot_mode"] = request.screenshot_mode
+    tasks[task_id]["screenshot_quality"] = request.screenshot_quality
     tasks[task_id]["_origin"] = origin
     if reused_task_id:
         old_task = tasks.get(reused_task_id, {})
@@ -998,7 +1186,7 @@ def task_status_payload(task_id: str, task: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/api/tasks")
-async def list_recent_tasks() -> dict[str, list[dict[str, Any]]]:
+async def list_recent_tasks(verify: bool = False) -> dict[str, Any]:
     # agent 经 /api/transcribe 提交的纯转录任务不进网页端历史：它没有 result.markdown，
     # 而且批量取原料不应该把用户的笔记历史挤出这 20 条（过滤在截断之前）。
     # 网页端自己点的「仅转录」是用户要回看的成品，照常进历史（origin=web）。
@@ -1006,6 +1194,20 @@ async def list_recent_tasks() -> dict[str, list[dict[str, Any]]]:
         if task.get("output") != "transcript":
             return True
         return task.get("_origin") == "web"
+
+    pruned: list[str] = []
+    if verify:
+        # 刷新时校验本地文件：目录或 task.json 已经没了的任务直接摘掉
+        for task_id, task in list(tasks.items()):
+            if task.get("status") in ("queued", "processing", "cancelling"):
+                continue
+            job = running_jobs.get(task_id)
+            if job and not job.done():
+                continue
+            directory = task_directory(task_id)
+            if not (directory / "task.json").is_file():
+                tasks.pop(task_id, None)
+                pruned.append(task_id)
 
     ordered = sorted(
         (item for item in tasks.items() if is_visible(item[1])),
@@ -1029,7 +1231,7 @@ async def list_recent_tasks() -> dict[str, list[dict[str, Any]]]:
                 "elapsed_seconds": task_elapsed_seconds(task),
             }
         )
-    return {"tasks": summaries}
+    return {"tasks": summaries, "pruned": pruned}
 
 
 @app.get("/api/task/{task_id}")
@@ -1114,9 +1316,1003 @@ async def get_task_transcript(
     }
 
 
+@app.get("/api/asr-providers")
+async def asr_providers() -> dict[str, Any]:
+    """在线转写服务的默认地址 / 模型 / 体积上限。
+
+    前端只按这里渲染，不自带一份默认值——两边各写一份就是下一次"页面上选的是新
+    地址、请求打到旧地址"的种子（内置 LLM 档位已经踩过这条）。
+    """
+    return {
+        "providers": [
+            {
+                "id": key,
+                "label": spec.label,
+                "base_url": spec.default_base_url,
+                "model": spec.default_model,
+                "editable_base_url": spec.editable_base_url,
+                "key_hint": spec.key_hint,
+            }
+            for key, spec in online_asr.PROVIDERS.items()
+        ],
+    }
+
+
+@app.get("/api/task/{task_id}/blocks")
+async def get_task_blocks(task_id: str) -> dict[str, Any]:
+    """把笔记切成块，并把每块对到转写分段上（点哪行截哪行的基础）。
+
+    块序号是**唯一真源**：前端渲染完按这个顺序给 DOM 打 ``data-block-index``，
+    文件里没有对齐结果时（例如纯转录），``aligned`` 会是 false，前端据此禁用
+    "定位截图"按钮而不是猜。
+    """
+    try:
+        directory = task_directory(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+    notes_path = directory / "notes.md"
+    if not notes_path.is_file():
+        notes_path = directory / "transcript.md"
+    if not notes_path.is_file():
+        raise HTTPException(status_code=404, detail="笔记正文不存在")
+    try:
+        markdown = notes_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
+
+    blocks = notes_edit.parse_blocks(markdown)
+    segments: list[TranscriptSegment] = []
+    transcript_path = directory / "transcript.json"
+    if transcript_path.is_file():
+        try:
+            payload = json.loads(transcript_path.read_text(encoding="utf-8"))
+            segments = [
+                TranscriptSegment(
+                    float(item.get("start") or 0),
+                    float(item.get("end") or 0),
+                    str(item.get("text") or ""),
+                )
+                for item in (payload.get("segments") or [])
+                if isinstance(item, dict)
+            ]
+        except (OSError, ValueError, TypeError):
+            segments = []
+
+    times = notes_edit.resolve_block_times(blocks, segments)
+    payload = notes_edit.blocks_payload(blocks)
+    shot_state = read_shot_state(task_id)
+    images_by_block: dict[int, list[dict[str, Any]]] = {}
+    for image in shot_state.get("images") or []:
+        try:
+            index = int(image.get("block_index"))
+        except (TypeError, ValueError):
+            continue
+        images_by_block.setdefault(index, []).append(image)
+    for entry, info in zip(payload, times):
+        entry["images"] = images_by_block.get(int(entry["index"]), [])
+        seconds = info.get("seconds")
+        if seconds is not None:
+            entry["segment_start"] = round(float(seconds), 1)
+            # note=笔记自带时间戳 / aligned=对上转写 / inherited=沿用上一块
+            entry["time_source"] = info.get("source")
+    return {
+        "task_id": task_id,
+        "block_count": len(blocks),
+        "segment_count": len(segments),
+        # 有没有「能用的时间」才算数：笔记自带时间戳时，没有 transcript.json 也能定位
+        "aligned": any(entry.get("segment_start") is not None for entry in payload),
+        "blocks": payload,
+    }
+
+
+@app.get("/api/task/{task_id}/note")
+async def get_task_note(task_id: str) -> dict[str, Any]:
+    """读当前 notes.md 正文（插图/删图后前端重新渲染用，避免靠块拼回全文）。"""
+    try:
+        directory = task_directory(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+    notes_path = directory / "notes.md"
+    if not notes_path.is_file():
+        raise HTTPException(status_code=404, detail="笔记正文不存在")
+    try:
+        markdown = notes_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
+    return {"task_id": task_id, "markdown": markdown}
+
+
+# ---------------- 素材源与定位截图（P2） ----------------
+# 概念分离：任务(笔记) 与 截图素材源 没有前后依赖（方案 §6.1）。
+# 素材源状态单独存 shot_state.json，**不进 task.json**：
+#   task.json 由 persist_task_runtime 高频读改写、又被 write_task_manifest 全量重写，
+#   截图面板再往里写第三份，三者会互相覆盖（写清单时把进度抹掉、写进度时把清单抹掉）。
+# 换源/改清晰度/插图都不触发「开始生成」。
+
+SHOT_STATE_FILE = "shot_state.json"
+
+SHOT_SOURCE_DEFAULTS: dict[str, Any] = {
+    "kind": "unset",
+    "path": None,
+    "url": None,
+    "duration": None,
+    "width": None,
+    "height": None,
+    "warning": None,
+    "ready": False,
+    "progress": 0,
+    "error": None,
+    # 只有用户在这台机器上真正点过下载（或切清晰度）才置 True；
+    # 生成时记录下来的 url 只是线索，不代表素材已在本地
+    "downloaded": False,
+    # 暂停：保留 progress 与磁盘上的 .part，切回同一档位从断点续传
+    "paused": False,
+    "note": None,
+}
+
+
+def _shot_default_state() -> dict[str, Any]:
+    return {
+        "mode": "off",
+        "quality": "readable",
+        "interval": 30,
+        "source": dict(SHOT_SOURCE_DEFAULTS),
+        "timeline_signature": None,
+        "images": [],
+    }
+
+
+def read_shot_state(task_id: str) -> dict[str, Any]:
+    raw: Any = None
+    path = task_directory(task_id) / SHOT_STATE_FILE
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            raw = None
+    if not isinstance(raw, dict):
+        # 兼容 1.5.0 测试包：那一版把 shot 直接塞在 task.json 里，读过一次即可
+        legacy = read_task_manifest(task_id).get("shot")
+        raw = legacy if isinstance(legacy, dict) else None
+    state = _shot_default_state()
+    if isinstance(raw, dict):
+        for key in (
+            "mode",
+            "quality",
+            "interval",
+            "frame_count",
+            "timeline_signature",
+            "baseline_duration",
+            "timeline_mismatch",
+        ):
+            if key in raw:
+                state[key] = raw[key]
+        source = raw.get("source")
+        if isinstance(source, dict):
+            state["source"].update(
+                {key: value for key, value in source.items() if key in SHOT_SOURCE_DEFAULTS}
+            )
+        if isinstance(raw.get("images"), list):
+            state["images"] = [item for item in raw["images"] if isinstance(item, dict)]
+    return state
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    """同目录临时文件 + os.replace：写一半崩掉也不会留下半截 JSON。"""
+    temporary = path.with_name(f"{path.name}.tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    os.replace(temporary, path)
+
+
+def write_shot_state(task_id: str, state: dict[str, Any]) -> None:
+    """只写 shot_state.json，不碰 task.json（见上方「素材源与定位截图」的说明）。"""
+    _write_json_atomic(task_directory(task_id) / SHOT_STATE_FILE, state)
+
+
+def _quality_media(task_id: str, quality: str) -> Path | None:
+    """某一清晰度档在磁盘上的成品文件（下过就有，用于切档复用）。"""
+    for path in sorted(task_directory(task_id).glob(f"shot_{quality}.*")):
+        if path.is_file() and path.suffix.lower() not in {".part", ".ytdl"}:
+            return path
+    return None
+
+
+def resolve_shot_media(task_id: str, state: dict[str, Any]) -> Path | None:
+    """当前可用的素材视频：显式登记的路径优先，其次按清晰度/旧命名 glob，最后本地原片。"""
+    task_dir = task_directory(task_id)
+    candidates: list[Path] = []
+    source = state.get("source") or {}
+    if source.get("path"):
+        candidates.append(task_dir / str(source["path"]))
+    quality = str(state.get("quality") or "readable")
+    for stem in (f"shot_{quality}", "shot_preview", "preview"):
+        candidates.extend(sorted(task_dir.glob(f"{stem}.*")))
+    for name in (
+        "shot_local.mp4", "shot_local.mkv", "shot_local.webm", "shot_local.mov",
+        "input.mp4", "input.mkv", "input.webm", "input.mov", "input.flv",
+    ):
+        candidates.append(task_dir / name)
+    for path in candidates:
+        if path.is_file() and path.suffix.lower() not in {".part", ".ytdl"}:
+            return path
+    return None
+
+
+def _shot_public_state(task_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    """给前端看的派生状态：state 一列（off/unset/pending/busy/ready/error）+ 可清理文件清单。
+
+    落盘的 shot_state.json 不存 state，避免派生字段和 mode/source 打架。
+    关键：有没有就绪以磁盘上真有素材为准，光有 url/ready 标记不算（旧任务常是空挂）。
+    """
+    source = state.get("source") or {}
+    mode = str(state.get("mode") or "off")
+    media = resolve_shot_media(task_id, state)
+    progress = int(source.get("progress") or 0)
+    if source.get("error"):
+        phase = "error"
+    elif source.get("kind") == "file":
+        phase = "ready" if media is not None else "pending"
+    elif source.get("kind") == "url":
+        if (
+            media is not None
+            and source.get("downloaded")
+            and source.get("ready")
+            and progress >= 100
+        ):
+            phase = "ready"
+        elif source.get("paused"):
+            # 用户暂停：进度保留在 shot_state.json 里，切回同一档位会续传
+            phase = "paused"
+        elif 0 < progress < 100:
+            phase = "busy"
+        else:
+            phase = "pending"  # 有地址但还没真正落盘：显示「未下载」
+    elif mode != "off":
+        phase = "unset"
+    else:
+        phase = "off"
+    public = dict(state)
+    public["state"] = phase
+    # 已就绪且实际高度达到档位要求时，登录态一类旧 warning 一律不再对外显示
+    quality = str(state.get("quality") or "readable")
+    min_height = SHOT_QUALITY_MIN_HEIGHTS.get(quality, 0)
+    source_public = public.get("source")
+    if isinstance(source_public, dict):
+        height = source_public.get("height")
+        if phase == "ready" and height and int(height) >= min_height:
+            source_public["warning"] = None
+    public["old_files"] = _shot_old_files(task_id, state)
+    return public
+
+
+def _shot_old_files(task_id: str, state: dict[str, Any]) -> list[str]:
+    """当前素材源之外的旧预览文件（清理接口与确认框都用它，先算数量再删）。
+
+    只认媒体后缀：``shot_*`` 也会命中 ``shot_state.json``，清理旧预览时把它删了
+    就等于把截图状态一起清掉。
+    """
+    current = resolve_shot_media(task_id, state)
+    keep = {current.name} if current is not None else set()
+    return sorted(
+        path.name
+        for path in task_directory(task_id).glob("shot_*")
+        if path.is_file()
+        and path.name not in keep
+        and path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".m4a"}
+    )
+
+
+def shot_payload(task_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    media = resolve_shot_media(task_id, state)
+    directory = task_directory(task_id)
+    return {
+        "task_id": task_id,
+        "shot": _shot_public_state(task_id, state),
+        "media_path": media.name if media else None,
+        "media_size": media.stat().st_size if media else 0,
+        "can_shoot": (directory / "notes.md").is_file(),
+        "notes_updated_at": (directory / "notes.md").stat().st_mtime
+        if (directory / "notes.md").is_file()
+        else None,
+    }
+
+
+async def _ensure_shot_baseline(task_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    """首次访问时用当前素材补一条时间轴基线（音频指纹 + 时长），供之后换源比对。"""
+    media = resolve_shot_media(task_id, state)
+    if media is None:
+        return state
+    changed = False
+    if not isinstance(state.get("timeline_signature"), dict):
+        try:
+            signature = await video_processor.timeline_signature(media)
+        except Exception:
+            signature = None
+        if signature:
+            state["timeline_signature"] = signature
+            changed = True
+    if not state.get("baseline_duration"):
+        try:
+            state["baseline_duration"] = round(float(await video_processor.media_duration(media)), 1)
+            changed = True
+        except Exception:
+            pass
+    if changed:
+        write_shot_state(task_id, state)
+    return state
+
+
+async def _download_shot_source(
+    task_id: str,
+    url: str,
+    quality: str,
+    cookie: dict[str, str] | None = None,
+) -> None:
+    """后台下载素材源；进度与结果都写回 shot_state.json。
+
+    暂停或切换清晰度时会把取消开关置位，下载线程尽快停下并保留 .part 半成品；
+    切回同一档位会从断点续传，不会从头再来。
+
+    ``cookie`` 必须一路带到 yt-dlp：不带就是匿名下载，B 站只给 480P，还会误报
+    「登录态已失效」。面板触发的重新下载拿不到当次请求的 cookie，退回本机保存的那份。
+    """
+    if cookie is None:
+        try:
+            cookie = config_store.load_bili_credentials()
+        except Exception:  # 凭据解不开就按匿名下，提示由下载层自己给
+            cookie = None
+    stop = threading.Event()
+    shot_download_stops[task_id] = stop
+    state = read_shot_state(task_id)
+    state["quality"] = quality
+    state["source"].update(
+        kind="url",
+        url=url,
+        path=None,
+        ready=False,
+        progress=1,
+        error=None,
+        downloaded=True,
+        paused=False,
+    )
+    write_shot_state(task_id, state)
+    notes: list[str] = []
+
+    def report_progress(downloaded: int, total: int) -> None:
+        """下载进度回写 shot_state.json：面板轮询 shot 状态即可显示百分比。"""
+        try:
+            current = read_shot_state(task_id)
+            source = current["source"]
+            source["downloaded_bytes"] = int(downloaded)
+            source["total_bytes"] = int(total)
+            if total > 0:
+                source["progress"] = max(1, min(99, int(downloaded * 100 / total)))
+            write_shot_state(task_id, current)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _mark_paused() -> None:
+        """用户暂停或切换清晰度：保留已下载进度，等下一次续传。"""
+        current = read_shot_state(task_id)
+        source = current["source"]
+        source.update(ready=False, error=None, paused=True)
+        source["note"] = "下载已暂停，进度已保留；点「重新下载」或切回该清晰度可继续"
+        write_shot_state(task_id, current)
+
+    try:
+        path = await video_processor.download_preview_video(
+            url,
+            task_id,
+            cookie,
+            quality=quality,
+            notes=notes,
+            progress=report_progress,
+            should_abort=stop.is_set,
+        )
+    except asyncio.CancelledError:
+        if stop.is_set():
+            _mark_paused()
+            return
+        raise
+    except Exception as exc:
+        # 暂停时底层可能抛普通异常（yt-dlp 把中断包装成下载失败），按暂停处理
+        if stop.is_set():
+            _mark_paused()
+            return
+        state = read_shot_state(task_id)
+        state["source"].update(ready=False, progress=0, error=str(exc))
+        write_shot_state(task_id, state)
+        return
+    finally:
+        if shot_download_stops.get(task_id) is stop:
+            shot_download_stops.pop(task_id, None)
+    duration = await video_processor.media_duration(path)
+    signature = await video_processor.timeline_signature(path)
+    dimensions = await asyncio.to_thread(video_processor.media_dimensions, path)
+    min_height = SHOT_QUALITY_MIN_HEIGHTS.get(quality, 360)
+    actual_height = dimensions[1] if dimensions else None
+    # 只有真的没拿到档位要求的清晰度才提示；下载成功时必须清掉旧 warning，
+    # 否则登录态那一类过时提示会一直挂在面板上（用户 2026-12-11 反馈）。
+    warning = None
+    if actual_height is not None and actual_height < min_height:
+        warning = (
+            f"实际只拿到 {actual_height}P：B 站没有下发更高清晰度"
+            "（720P 需登录，1080P 需大会员）"
+        )
+    state = read_shot_state(task_id)
+    state["quality"] = quality
+    state["source"].update(
+        kind="url",
+        url=url,
+        path=path.name,
+        duration=round(duration, 1),
+        ready=True,
+        progress=100,
+        error=None,
+        downloaded=True,
+        warning=warning,
+        width=dimensions[0] if dimensions else None,
+        height=actual_height,
+    )
+    task = tasks.get(task_id)
+    if task is not None:
+        for note in notes:
+            if note not in task["logs"]:
+                task["logs"].append(note)
+    match = video_processor.signatures_match(state.get("timeline_signature"), signature)
+    state["timeline_mismatch"] = match is False
+    if state.get("timeline_signature") is None and signature:
+        state["timeline_signature"] = signature
+    if state.get("baseline_duration") is None:
+        state["baseline_duration"] = round(float(duration), 1)
+    if match is False and signature:
+        # 用户确认过的换源以新指纹为准，避免每次都弹确认
+        state["pending_signature"] = signature
+    write_shot_state(task_id, state)
+
+
+async def _pause_shot_download(task_id: str) -> None:
+    """停下当前素材源下载（保留 .part），等旧任务退场。
+
+    暂停按钮与切换清晰度共用：不取消任务，只置位取消开关，让下载线程
+    自己收尾，避免两个下载同时往同一个任务目录写文件。
+    """
+    stop = shot_download_stops.get(task_id)
+    if stop is not None:
+        stop.set()
+    job = shot_download_jobs.get(task_id)
+    if job is not None and not job.done():
+        await asyncio.wait({job}, timeout=20)
+    shot_download_jobs.pop(task_id, None)
+    stale = shot_download_stops.pop(task_id, None)
+    if stale is not None:
+        stale.set()
+
+
+async def _start_shot_download(
+    task_id: str,
+    url: str,
+    quality: str,
+    cookie: dict[str, str] | None = None,
+) -> None:
+    """先暂停旧的下载任务，再挂新的：同一任务任何时候只有一个下载在跑。"""
+    await _pause_shot_download(task_id)
+    job = asyncio.create_task(_download_shot_source(task_id, url, quality, cookie))
+    shot_download_jobs[task_id] = job
+
+
+class ShotSourceRequest(BaseModel):
+    url: str
+    quality: Literal["preview", "readable", "sharp"] = "readable"
+
+
+class ShotQualityRequest(BaseModel):
+    quality: Literal["preview", "readable", "sharp"]
+
+
+class ShotInsertRequest(BaseModel):
+    block_index: int = Field(ge=0)
+    offset_seconds: float = 0
+    caption: str | None = None
+    # 前端对「未对齐行」会传上一处对齐时间，后端据此取帧而不是 409
+    base_seconds: float | None = None
+    # 图片行「替换」：只替换这张图，别按块号清扫（图片行的块号是图片自己的）
+    replace_file: str | None = None
+
+
+class ShotIntervalRequest(BaseModel):
+    interval: int = Field(default=30, ge=5, le=300)
+
+
+@app.get("/api/task/{task_id}/shots")
+async def get_shot_state(task_id: str) -> dict[str, Any]:
+    try:
+        directory = task_directory(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+    # 不存在的任务要报 404：否则 task_id 打错时面板显示「未启用」，看起来像功能没生效
+    if not (directory / "task.json").is_file():
+        raise HTTPException(status_code=404, detail="任务不存在")
+    state = read_shot_state(task_id)
+    state = await _ensure_shot_baseline(task_id, state)
+    return shot_payload(task_id, state)
+
+
+@app.post("/api/task/{task_id}/shots/source")
+async def set_shot_source(task_id: str, request: Request) -> dict[str, Any]:
+    """设置素材源：JSON {url, quality} 走后台下载；multipart 直接把文件挂到已有任务。"""
+    try:
+        state = read_shot_state(task_id)
+        task_dir = task_directory(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        payload = await request.json()
+        url = str((payload or {}).get("url") or "").strip()
+        quality = str((payload or {}).get("quality") or "readable")
+        if not url:
+            # 面板"一键重下"不带链接：回退任务生成时记录的源地址
+            url = str(read_task_manifest(task_id).get("source_url") or "").strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="缺少视频链接，且该任务没有记录来源地址")
+        if quality not in ("preview", "readable", "sharp"):
+            raise HTTPException(status_code=400, detail="未知的清晰度档")
+        state["quality"] = quality
+        state["source"].update(
+            kind="url", url=url, path=None, ready=False, progress=1, error=None, paused=False
+        )
+        write_shot_state(task_id, state)
+        await _start_shot_download(task_id, url, quality)
+        return shot_payload(task_id, read_shot_state(task_id))
+
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "filename"):
+        raise HTTPException(status_code=400, detail="缺少上传文件")
+    filename = Path(getattr(upload, "filename", "") or "upload.bin").name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in ALLOWED_MEDIA_SUFFIXES:
+        raise HTTPException(status_code=415, detail="不支持的媒体文件类型")
+    target = task_dir / f"shot_local{suffix}"
+    written = 0
+    try:
+        async with aiofiles.open(target, "wb") as destination:
+            while chunk := await upload.read(1024 * 1024):
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"上传文件超过大小限制（上限 {MAX_UPLOAD_MB} MB）",
+                    )
+                await destination.write(chunk)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    finally:
+        await upload.close()
+
+    signature = await video_processor.timeline_signature(target)
+    duration = await video_processor.media_duration(target)
+    confirm = str(form.get("confirm") or request.query_params.get("confirm") or "").strip().lower() in {"1", "true", "yes"}
+    had_baseline = bool(state.get("timeline_signature") or state.get("baseline_duration"))
+    same = video_processor.signatures_match(state.get("timeline_signature"), signature)
+    if same is None:
+        # 没有音频指纹（旧任务/提取失败）时用时长兜底：差 1 秒以上基本就是另一条视频
+        baseline_duration = state.get("baseline_duration") or (state.get("source") or {}).get("duration")
+        if baseline_duration:
+            same = abs(float(duration) - float(baseline_duration)) <= 1.0
+    if same is False and not confirm:
+        target.unlink(missing_ok=True)
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "素材视频与生成笔记的音频不是同一条，定位可能偏；仍要继续吗？",
+                "code": "timeline_mismatch",
+                "source": {
+                    "duration": round(float(duration), 1),
+                    "baseline_duration": state.get("baseline_duration"),
+                },
+            },
+        )
+    state["quality"] = "sharp" if (form.get("quality") == "sharp") else state.get("quality", "readable")
+    state["source"].update(
+        kind="file",
+        url=None,
+        path=target.name,
+        duration=round(duration, 1),
+        ready=True,
+        progress=100,
+        error=None,
+    )
+    state["timeline_signature"] = signature or state.get("timeline_signature")
+    state["baseline_duration"] = round(float(duration), 1)
+    state.pop("timeline_mismatch", None)
+    state.pop("pending_signature", None)
+    write_shot_state(task_id, state)
+    result = shot_payload(task_id, state)
+    result["baseline_created"] = not had_baseline
+    return result
+
+
+@app.post("/api/task/{task_id}/shots/reveal")
+async def reveal_shot_media(task_id: str) -> dict[str, Any]:
+    """在系统文件管理器里定位当前素材视频（只对本地已存在的文件有效）。"""
+    state = read_shot_state(task_id)
+    media = resolve_shot_media(task_id, state)
+    if media is None:
+        raise HTTPException(status_code=409, detail="素材视频还没下载到本地")
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer.exe", f"/select,{media}"])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(media)])
+        else:
+            subprocess.Popen(["xdg-open", str(media.parent)])
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"打开文件夹失败：{exc}") from exc
+    return {"path": str(media)}
+
+
+@app.post("/api/task/{task_id}/shots/quality")
+async def set_shot_quality(task_id: str, payload: ShotQualityRequest) -> dict[str, Any]:
+    state = read_shot_state(task_id)
+    source = state.get("source") or {}
+    if source.get("kind") != "url" or not source.get("url"):
+        raise HTTPException(
+            status_code=409, detail="只有链接素材源可以切换清晰度；本地文件保持原片清晰度"
+        )
+    # 这一档之前下过就直接复用，不重新跑下载（下载过的档位切换应瞬时完成）
+    cached = _quality_media(task_id, payload.quality)
+    if cached is not None:
+        state["quality"] = payload.quality
+        state["source"].update(
+            kind="url",
+            path=cached.name,
+            ready=True,
+            progress=100,
+            error=None,
+            downloaded=True,
+        )
+        write_shot_state(task_id, state)
+        return shot_payload(task_id, state)
+    await _start_shot_download(task_id, str(source["url"]), payload.quality)
+    return shot_payload(task_id, read_shot_state(task_id))
+
+
+@app.post("/api/task/{task_id}/shots/pause")
+async def pause_shot_download(task_id: str) -> dict[str, Any]:
+    """暂停素材源下载：保留已下载进度，之后重新下载同一档位会从断点续传。"""
+    await _pause_shot_download(task_id)
+    return shot_payload(task_id, read_shot_state(task_id))
+
+
+async def _block_start_seconds(task_id: str, block_index: int) -> float | None:
+    """把一块对到「该截哪一秒」：笔记自带时间戳优先，没有转写也能用。"""
+    directory = task_directory(task_id)
+    segments: list[TranscriptSegment] = []
+    transcript_path = directory / "transcript.json"
+    if transcript_path.is_file():
+        try:
+            payload = json.loads(transcript_path.read_text(encoding="utf-8"))
+            segments = [
+                TranscriptSegment(
+                    float(item.get("start") or 0),
+                    float(item.get("end") or 0),
+                    str(item.get("text") or ""),
+                )
+                for item in (payload.get("segments") or [])
+                if isinstance(item, dict)
+            ]
+        except (OSError, ValueError, TypeError):
+            segments = []
+    notes_path = directory / "notes.md"
+    if not notes_path.is_file():
+        return None
+    try:
+        blocks = notes_edit.parse_blocks(notes_path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    if block_index >= len(blocks):
+        return None
+    times = notes_edit.resolve_block_times(blocks, segments)
+    if block_index >= len(times):
+        return None
+    seconds = times[block_index].get("seconds")
+    return float(seconds) if seconds is not None else None
+
+
+@app.post("/api/task/{task_id}/shot")
+async def insert_shot(task_id: str, payload: ShotInsertRequest) -> dict[str, Any]:
+    """点某块插图：按块定位取帧、插进 notes.md，并把清单写回 shot_state.json。"""
+    state = read_shot_state(task_id)
+    media = resolve_shot_media(task_id, state)
+    if media is None:
+        raise HTTPException(
+            status_code=409, detail="素材源未就绪：先在截图面板下载或上传视频"
+        )
+    notes_path = task_directory(task_id) / "notes.md"
+    if not notes_path.is_file():
+        raise HTTPException(status_code=404, detail="笔记正文不存在")
+    start = None
+    if payload.base_seconds is not None:
+        start = max(0.0, float(payload.base_seconds))
+    elif payload.replace_file:
+        # 图片行替换没带时间：按清单里这张图原本的秒数重截
+        target = Path(payload.replace_file).name
+        for item in state.get("images") or []:
+            if str(item.get("file") or "") == target and item.get("seconds") is not None:
+                start = max(0.0, float(item.get("seconds")))
+                break
+    if start is None:
+        start = await _block_start_seconds(task_id, payload.block_index)
+    if start is None:
+        raise HTTPException(status_code=409, detail="该块没有对齐到转写，无法定位")
+    seconds = max(0.0, start + float(payload.offset_seconds or 0))
+    image_quality = str(state.get("quality") or "readable")
+    if image_quality not in ("preview", "readable", "sharp"):
+        image_quality = "readable"
+    image_path = await video_processor.extract_frame_at(
+        media, task_id, seconds, quality=image_quality
+    )
+    if image_path is None:
+        raise HTTPException(status_code=500, detail="取帧失败：视频里没有可解码的画面")
+    try:
+        markdown = notes_path.read_text(encoding="utf-8")
+        replaced: list[str] = []
+        in_place = False
+        if payload.replace_file:
+            # 图片行替换：只换这一张的 src，不删行——删行会让后面的块整体前移，
+            # 图就插到上一块去了。只有找不到那一行时才退回「按块号插」。
+            target = Path(payload.replace_file).name
+            if target:
+                new_src = f"./frames/{image_path.name}"
+                for old_src in (f"./frames/{target}", f"frames/{target}"):
+                    markdown, hit = notes_edit.replace_image(markdown, old_src, new_src)
+                    if hit:
+                        in_place = True
+                        break
+                # 同名（同秒重截）时新文件已经写到同一路径，不能再删
+                if target != image_path.name:
+                    (task_directory(task_id) / FRAMES_DIR_NAME / target).unlink(missing_ok=True)
+                replaced.append(target)
+        else:
+            # 同一块重复点「截图」= 替换：清掉这一块之前的图（含磁盘文件）。
+            # 这些图都在目标块之后，删掉不会让目标块的序号前移。
+            for item in list(state.get("images") or []):
+                try:
+                    same_block = int(item.get("block_index")) == payload.block_index
+                except (TypeError, ValueError):
+                    same_block = False
+                name = str(item.get("file") or "")
+                if not same_block or not name:
+                    continue
+                markdown, _removed = notes_edit.remove_image(markdown, f"./frames/{name}")
+                markdown, _removed_plain = notes_edit.remove_image(markdown, f"frames/{name}")
+                (task_directory(task_id) / FRAMES_DIR_NAME / name).unlink(missing_ok=True)
+                replaced.append(name)
+        blocks = notes_edit.parse_blocks(markdown)
+        alt = (payload.caption or "").strip() or "截图"
+        if in_place:
+            target_index = payload.block_index
+            new_markdown = markdown
+        else:
+            if payload.block_index >= len(blocks):
+                raise IndexError(
+                    f"块序号越界：{payload.block_index}（共 {len(blocks)} 块）"
+                )
+            target_index = payload.block_index
+            # 与生成链路一致用 "./frames/" 前缀：前端 NOTE_IMAGE_RE / HTML 导出都按它改写
+            new_markdown = notes_edit.insert_image_after_block(
+                markdown, target_index, alt, f"./frames/{image_path.name}"
+            )
+    except IndexError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    notes_path.write_text(new_markdown, encoding="utf-8")
+    sync_archive_note(task_id, new_markdown)
+    entry = {
+        "block_index": target_index,
+        "block_hash": (
+            notes_edit.block_hash(blocks[target_index])
+            if 0 <= target_index < len(blocks)
+            else None
+        ),
+        "seconds": round(seconds, 1),
+        "offset": payload.offset_seconds,
+        "file": image_path.name,
+        "caption": alt,
+    }
+    state["images"] = [
+        item
+        for item in state.get("images") or []
+        if str(item.get("file") or "") not in replaced and item.get("file") != image_path.name
+    ]
+    state["images"].append(entry)
+    write_shot_state(task_id, state)
+    return {
+        "task_id": task_id,
+        "block_index": target_index,
+        "seconds": round(seconds, 1),
+        "replaced": replaced,
+        "markdown": notes_edit.render_image_line(alt, f"./frames/{image_path.name}"),
+        "image_url": f"/api/image/{task_id}/{image_path.name}",
+        "shot": state,
+    }
+
+
+@app.post("/api/task/{task_id}/shot/upload")
+async def upload_shot_image(
+    task_id: str,
+    file: UploadFile = File(...),
+    block_index: int = Form(...),
+    caption: str | None = Form(None),
+    replace: bool = Form(True),
+    target_file: str | None = Form(None),
+) -> dict[str, Any]:
+    """本地图片落进 frames/：replace=True 替换该块已有截图；False 追加一张（剪贴板截图用）。"""
+    state = read_shot_state(task_id)
+    notes_path = task_directory(task_id) / "notes.md"
+    if not notes_path.is_file():
+        raise HTTPException(status_code=404, detail="笔记文件不存在")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="上传的图片是空的")
+    if len(data) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="图片超过 15MB")
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"):
+        raise HTTPException(status_code=400, detail="只支持 jpg/png/webp/gif/bmp")
+    frames_dir = task_directory(task_id) / FRAMES_DIR_NAME
+    frames_dir.mkdir(exist_ok=True)
+    stamp = int(time.time() * 1000)
+    if replace:
+        name = f"shot_upload_{stamp}{suffix}"
+    else:
+        # 剪贴板截图：按块编号命名；毫秒可能在连点时撞车，用纳秒保证唯一
+        name = f"clip_{block_index}_{time.time_ns()}{suffix}"
+    (frames_dir / name).write_bytes(data)
+    try:
+        markdown = notes_path.read_text(encoding="utf-8")
+        replaced: list[str] = []
+        in_place = False
+        if target_file:
+            # 图片行「换本地图」：原地换 src，不删行（删行会让后面的块序号前移，
+            # 新图就落到上一块去了）。只有找不到那一行时才退回「按块号插」。
+            target = Path(target_file).name
+            if target:
+                new_src = f"./frames/{name}"
+                for old_src in (f"./frames/{target}", f"frames/{target}"):
+                    markdown, hit = notes_edit.replace_image(markdown, old_src, new_src)
+                    if hit:
+                        in_place = True
+                        break
+                (frames_dir / target).unlink(missing_ok=True)
+                replaced.append(target)
+        for item in list(state.get("images") or []) if (replace and not target_file) else []:
+            try:
+                same_block = int(item.get("block_index")) == block_index
+            except (TypeError, ValueError):
+                same_block = False
+            old_name = str(item.get("file") or "")
+            if not same_block or not old_name:
+                continue
+            markdown, _r = notes_edit.remove_image(markdown, f"./frames/{old_name}")
+            markdown, _r2 = notes_edit.remove_image(markdown, f"frames/{old_name}")
+            (frames_dir / old_name).unlink(missing_ok=True)
+            replaced.append(old_name)
+        blocks = notes_edit.parse_blocks(markdown)
+        alt = (caption or "").strip() or "截图"
+        if in_place:
+            target_index = block_index
+            new_markdown = markdown
+        else:
+            if block_index >= len(blocks):
+                raise IndexError(f"块序号越界：{block_index}（共 {len(blocks)} 块）")
+            target_index = block_index
+            new_markdown = notes_edit.insert_image_after_block(
+                markdown, target_index, alt, f"./frames/{name}"
+            )
+    except IndexError as exc:
+        (frames_dir / name).unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    notes_path.write_text(new_markdown, encoding="utf-8")
+    sync_archive_note(task_id, new_markdown)
+    state["images"] = [
+        item
+        for item in state.get("images") or []
+        if str(item.get("file") or "") not in replaced and item.get("file") != name
+    ]
+    state["images"].append(
+        {
+            "block_index": target_index,
+            "block_hash": (
+                notes_edit.block_hash(blocks[target_index])
+                if 0 <= target_index < len(blocks)
+                else None
+            ),
+            "seconds": None,
+            "offset": 0,
+            "file": name,
+            "caption": alt,
+            "source": "upload" if replace else "clipboard",
+        }
+    )
+    write_shot_state(task_id, state)
+    return {
+        "task_id": task_id,
+        "block_index": block_index,
+        "replaced": replaced,
+        "markdown": notes_edit.render_image_line(alt, f"./frames/{name}"),
+        "image_url": f"/api/image/{task_id}/{name}",
+        "shot": state,
+    }
+
+
+@app.delete("/api/task/{task_id}/shot/{name}")
+async def delete_shot(task_id: str, name: str) -> dict[str, Any]:
+    if Path(name).name != name:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    notes_path = task_directory(task_id) / "notes.md"
+    if notes_path.is_file():
+        markdown = notes_path.read_text(encoding="utf-8")
+        updated, _count = notes_edit.remove_image(markdown, f"./frames/{name}")
+        updated, _count_plain = notes_edit.remove_image(updated, f"frames/{name}")
+        notes_path.write_text(updated, encoding="utf-8")
+        sync_archive_note(task_id, updated)
+    (task_directory(task_id) / FRAMES_DIR_NAME / name).unlink(missing_ok=True)
+    state = read_shot_state(task_id)
+    state["images"] = [item for item in state.get("images") or [] if item.get("file") != name]
+    write_shot_state(task_id, state)
+    return {"task_id": task_id, "removed": name, "shot": state}
+
+
+@app.delete("/api/task/{task_id}/shots/old")
+async def cleanup_old_shot_media(task_id: str) -> dict[str, Any]:
+    """清理当前素材源之外的旧预览文件（切换清晰度后残留的多份 shot_*）。"""
+    state = read_shot_state(task_id)
+    directory = task_directory(task_id)
+    current = resolve_shot_media(task_id, state)
+    targets = _shot_old_files(task_id, state)
+    removed: list[str] = []
+    for name in targets:
+        path = directory / name
+        path.unlink(missing_ok=True)
+        removed.append(name)
+    return {
+        "task_id": task_id,
+        "removed": removed,
+        "count": len(removed),
+        "kept": current.name if current is not None else None,
+    }
+
+
+@app.post("/api/task/{task_id}/shots/interval")
+async def fill_interval_shots(task_id: str, payload: ShotIntervalRequest) -> dict[str, Any]:
+    """按需补齐定时截图：只产图、不改笔记、不重跑链路。"""
+    state = read_shot_state(task_id)
+    media = resolve_shot_media(task_id, state)
+    if media is None:
+        raise HTTPException(status_code=409, detail="素材源未就绪")
+    quality = str(state.get("quality") or "readable")
+    if quality not in ("preview", "readable", "sharp"):
+        quality = "readable"
+    paths = await video_processor.extract_frames(media, task_id, payload.interval, quality=quality)
+    state["interval"] = payload.interval
+    write_shot_state(task_id, state)
+    return {
+        "task_id": task_id,
+        "interval": payload.interval,
+        "count": len(paths),
+        "files": [path.name for path in paths],
+        "shot": state,
+    }
+
+
 @app.get("/api/whisper-models")
 async def whisper_models_status() -> dict[str, Any]:
-    """返回各 Whisper 模型在本机的缓存状态（供前端标注下拉框）。"""
     models = [
         {
             "id": model_id,
@@ -2070,7 +3266,8 @@ async def get_image(task_id: str, filename: str) -> FileResponse:
 
 @app.get("/api/download/{task_id}")
 async def download_summary_markdown(
-    task_id: str, format: Literal["markdown", "docx"] = "markdown"
+    task_id: str,
+    format: Literal["markdown", "docx"] = "markdown",
 ) -> Response:
     task = tasks.get(task_id)
     if not task:
@@ -2197,6 +3394,30 @@ async def delete_task(task_id: str) -> dict[str, bool]:
     return {"deleted": True}
 
 
+class TaskBatchDeleteRequest(BaseModel):
+    task_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+@app.post("/api/tasks/delete")
+async def delete_tasks_batch(payload: TaskBatchDeleteRequest) -> dict[str, Any]:
+    """批量删除任务及其本地文件；运行中的任务跳过而不是整单失败。"""
+    deleted: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for task_id in payload.task_ids:
+        if task_id not in tasks:
+            skipped.append({"task_id": task_id, "reason": "not_found"})
+            continue
+        job = running_jobs.get(task_id)
+        if job and not job.done():
+            skipped.append({"task_id": task_id, "reason": "running"})
+            continue
+        running_jobs.pop(task_id, None)
+        await video_processor.cleanup(task_id)
+        tasks.pop(task_id, None)
+        deleted.append(task_id)
+    return {"deleted": deleted, "skipped": skipped}
+
+
 def _format_page_nums(pages) -> str:
     """把分 P 对象 / 页码列表格式化为 “1、2、3”。"""
     nums = sorted(int(page.page if hasattr(page, "page") else page) for page in pages)
@@ -2214,6 +3435,27 @@ def append_asr_notes(task: dict[str, Any], whisper_result: dict[str, Any]) -> No
             f"模型加载用时 {load_seconds} 秒，转写用时 "
             f"{whisper_result.get('transcribe_seconds')} 秒"
         )
+
+
+def asr_display_name(request: "SummarizeRequest") -> str:
+    """进度与日志里怎么称呼这次转写：在线服务用它的名字，本机模型用档位名。"""
+    provider = (request.asr_config.provider or "").strip().lower()
+    if provider:
+        return online_asr.PROVIDERS[provider].label
+    return request.whisper_model
+
+
+def asr_source_label(request: "SummarizeRequest") -> str:
+    provider = (request.asr_config.provider or "").strip().lower()
+    if provider:
+        return f"online_{provider}"
+    return "paraformer" if request.whisper_model == "paraformer-zh" else "faster_whisper"
+
+
+def transcribe_start_message(request: "SummarizeRequest") -> str:
+    if online_asr.is_online_provider(request.asr_config.provider):
+        return f"正在把音频交给 {asr_display_name(request)} 并等待转写结果"
+    return f"正在加载 {request.whisper_model}（未缓存时可能下载模型）"
 
 
 async def run_queued_video_task(task_id: str, request: SummarizeRequest) -> None:
@@ -2286,8 +3528,31 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
         )
         cookie = douyin_cookie if source_kind == VideoSource.DOUYIN else bili_cookie
         reused_transcript = load_transcript_result(transcript_dir) if transcript_dir else None
+        requested_level = source_preference_level(
+            request.source_preference, prefer_subtitles=request.prefer_subtitles
+        )
         transcript_result = None if request.retranscribe else reused_transcript
         bili_pages_to_transcribe: list = []
+
+        # 起点高于缓存来源 → 作废缓存重跑（选「音频ASR」必须真重跑，不能被缓存短路）；
+        # 导入字幕只服务「导入字幕/auto」起点，选了平台字幕就不拿导入稿糊弄。
+        if transcript_result and not request.retranscribe and requested_level:
+            if cached_source_below_preference(
+                transcript_result.get("source"), requested_level
+            ):
+                task["logs"].append(
+                    "已有转录来自"
+                    f"「{transcript_source_label(transcript_result.get('source'))}」，"
+                    "低于所选起点，忽略缓存重新获取"
+                )
+                transcript_result = None
+        if (
+            transcript_result is not None
+            and task.get("subtitle_import")
+            and requested_level > 1
+        ):
+            transcript_result = None
+            task["logs"].append("所选起点排在导入字幕之后，忽略导入的字幕")
 
         if reused_transcript:
             set_progress(task, 1, "恢复任务信息", 8, "正在读取已有任务信息")
@@ -2325,9 +3590,28 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 task["logs"].append(
                     f"复用任务 {resume_task_id} 的 {len(transcript_result['segments'])} 个转录分段"
                 )
-        elif request.prefer_subtitles and not is_local:
+        elif requested_level == 4:
+            task["logs"].append("所选起点是音频ASR：跳过字幕，直接语音识别")
+        elif requested_level == 1:
+            task["logs"].append("所选起点是导入字幕，但本任务没有导入的字幕；已回退 音频ASR")
+        elif not is_local and requested_level in (0, 2, 3):
             set_progress(task, 2, "查找平台字幕", 16, "正在查找平台字幕")
-            subtitle = await video_processor.fetch_subtitles(source_url or "", info, cookie)
+            subtitle = None
+            if requested_level == 0:
+                subtitle = await video_processor.fetch_subtitles(
+                    source_url or "", info, cookie
+                )
+            elif requested_level == 2:
+                subtitle = await video_processor.fetch_subtitles(
+                    source_url or "", info, cookie, allow_sources=("platform_subtitle",)
+                )
+            else:
+                subtitle = await video_processor.fetch_subtitles(
+                    source_url or "",
+                    info,
+                    cookie,
+                    allow_sources=("platform_auto_caption",),
+                )
             if subtitle:
                 transcript_result = {
                     "segments": subtitle.segments,
@@ -2335,87 +3619,110 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                     "source": subtitle.source,
                 }
                 task["logs"].append(
-                    f"已使用平台字幕：{subtitle.language}，共 {len(subtitle.segments)} 段"
+                    f"已使用{transcript_source_label(subtitle.source)}："
+                    f"{subtitle.language}，共 {len(subtitle.segments)} 段"
                 )
-            else:
+            if subtitle is None and requested_level == 2:
+                task["logs"].append("平台字幕不可用，已回退 AI字幕")
+                subtitle = await video_processor.fetch_subtitles(
+                    source_url or "",
+                    info,
+                    cookie,
+                    allow_sources=("platform_auto_caption",),
+                )
+                if subtitle:
+                    transcript_result = {
+                        "segments": subtitle.segments,
+                        "language": subtitle.language,
+                        "source": subtitle.source,
+                    }
+                    task["logs"].append(
+                        f"已使用 AI字幕（平台自动字幕）：{subtitle.language}，"
+                        f"共 {len(subtitle.segments)} 段"
+                    )
+            bili_outcome = None
+            if transcript_result is None:
                 is_bilibili = (
                     video_processor.detect_source(source_url or "")
                     == VideoSource.BILIBILI
                 )
-                subtitle_outcome = (
+                bili_outcome = (
                     await video_processor.fetch_bilibili_subtitles(
                         source_url or "", cookie, only_pages=request.bilibili_pages or None
                     )
                     if is_bilibili
                     else None
                 )
-                if subtitle_outcome is not None:
-                    bili_pages_to_transcribe = list(subtitle_outcome.pages_to_transcribe)
-                    if subtitle_outcome.title:
-                        info["title"] = subtitle_outcome.title
-                    if subtitle_outcome.pages:
-                        info["duration"] = sum(
-                            page.duration for page in subtitle_outcome.pages
-                        ) or info.get("duration")
-                    if subtitle_outcome.total_pages > 1:
-                        # 记下了本次覆盖哪几个分 P，产物文件名才带得出 P 号与分 P 名
-                        info["bili_pages"] = [
-                            {"page": page.page, "part": page.part}
-                            for page in subtitle_outcome.pages
-                        ]
-                        info["bili_total_pages"] = subtitle_outcome.total_pages
-                        task["logs"].append(
-                            f"检测到 B 站分 P 视频：共 {subtitle_outcome.total_pages} 个分 P，"
-                            f"本次处理 {_format_page_nums(subtitle_outcome.pages)}"
-                        )
-                        update_task_manifest(task_id, info)
-                if subtitle_outcome is not None and subtitle_outcome.result:
-                    transcript_result = {
-                        "segments": subtitle_outcome.result.segments,
-                        "language": subtitle_outcome.result.language,
-                        "source": subtitle_outcome.result.source,
-                    }
+            if bili_outcome is not None:
+                bili_pages_to_transcribe = list(bili_outcome.pages_to_transcribe)
+                if bili_outcome.title:
+                    info["title"] = bili_outcome.title
+                if bili_outcome.pages:
+                    info["duration"] = sum(
+                        page.duration for page in bili_outcome.pages
+                    ) or info.get("duration")
+                if bili_outcome.total_pages > 1:
+                    # 记下了本次覆盖哪几个分 P，产物文件名才带得出 P 号与分 P 名
+                    info["bili_pages"] = [
+                        {"page": page.page, "part": page.part}
+                        for page in bili_outcome.pages
+                    ]
+                    info["bili_total_pages"] = bili_outcome.total_pages
                     task["logs"].append(
-                        f"已使用 B 站 AI 字幕：{subtitle_outcome.result.language}，"
-                        f"共 {len(subtitle_outcome.result.segments)} 段"
+                        f"检测到 B 站分 P 视频：共 {bili_outcome.total_pages} 个分 P，"
+                        f"本次处理 {_format_page_nums(bili_outcome.pages)}"
                     )
-                    if bili_pages_to_transcribe:
-                        task["logs"].append(
-                            "分 P "
-                            f"{_format_page_nums(bili_pages_to_transcribe)}"
-                            " 无 AI 字幕，将通过语音转写补齐"
-                        )
-                elif subtitle_outcome is not None:
-                    reason = subtitle_outcome.reason
-                    if reason == "credentials_missing":
-                        task["logs"].append(
-                            "未读取到可用的 B 站字幕轨；AI 字幕需要填写当前账号的 "
-                            "SESSDATA 等访问凭据"
-                        )
-                    elif reason == "no_track":
-                        task["logs"].append(
-                            "当前账号已登录，但该视频没有可用的 AI 字幕轨"
-                        )
-                    elif reason == "error":
-                        task["logs"].append(
-                            "读取 B 站 AI 字幕失败（网络或接口异常，"
-                            f"{subtitle_outcome.detail}）"
-                        )
-                    elif reason == "empty":
-                        task["logs"].append("B 站字幕轨存在但内容为空")
-                    if bili_pages_to_transcribe:
-                        task["logs"].append(
-                            f"分 P {_format_page_nums(bili_pages_to_transcribe)} 将通过语音转写"
-                        )
-                    task["logs"].append("未找到可用平台字幕，将进行语音转写")
+                    update_task_manifest(task_id, info)
+            if bili_outcome is not None and bili_outcome.result:
+                transcript_result = {
+                    "segments": bili_outcome.result.segments,
+                    "language": bili_outcome.result.language,
+                    "source": bili_outcome.result.source,
+                }
+                task["logs"].append(
+                    f"已使用 B 站 AI 字幕：{bili_outcome.result.language}，"
+                    f"共 {len(bili_outcome.result.segments)} 段"
+                )
+                if bili_pages_to_transcribe:
+                    task["logs"].append(
+                        "分 P "
+                        f"{_format_page_nums(bili_pages_to_transcribe)}"
+                        " 无 AI 字幕，将通过语音转写补齐"
+                    )
+            elif bili_outcome is not None:
+                reason = bili_outcome.reason
+                if reason == "credentials_missing":
+                    task["logs"].append(
+                        "未读取到可用的 B 站字幕轨；AI 字幕需要填写当前账号的 "
+                        "SESSDATA 等访问凭据"
+                    )
+                elif reason == "no_track":
+                    task["logs"].append("当前账号已登录，但该视频没有可用的 AI 字幕轨")
+                elif reason == "error":
+                    task["logs"].append(
+                        "读取 B 站 AI 字幕失败（网络或接口异常，"
+                        f"{bili_outcome.detail}）"
+                    )
+                elif reason == "empty":
+                    task["logs"].append("B 站字幕轨存在但内容为空")
+                if bili_pages_to_transcribe:
+                    task["logs"].append(
+                        f"分 P {_format_page_nums(bili_pages_to_transcribe)} 将通过语音转写"
+                    )
+            if transcript_result is None:
+                task["logs"].append("AI字幕不可用，已回退 音频ASR")
             title = info["title"]
 
         raise_if_cancel_requested(task)
         retry_media_path: Path | None = None
         if transcript_result is None or bili_pages_to_transcribe:
             set_progress(task, 3, "准备音频", 25, "正在准备音频")
-            advice = base_model_advice(
-                request.whisper_model, float(info.get("duration") or 0)
+            advice = (
+                None
+                if online_asr.is_online_provider(request.asr_config.provider)
+                else base_model_advice(
+                    request.whisper_model, float(info.get("duration") or 0)
+                )
             )
             if advice:
                 task["model_advice"] = advice
@@ -2443,7 +3750,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                         4,
                         "语音转写",
                         38,
-                        f"正在转写分 P {page.page}（{request.whisper_model} 模型）",
+                        f"正在转写分 P {page.page}（{asr_display_name(request)}）",
                     )
                     whisper_result = await run_transcription(
                         media_path,
@@ -2452,8 +3759,9 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                         title,
                         task.get("_cancel_event"),
                         progress_callback=transcribe_progress_reporter(
-                            task, request.whisper_model, f"分 P {page.page} "
+                            task, asr_display_name(request), f"分 P {page.page} "
                         ),
+                        asr_config=request.asr_config,
                     )
                     raise_if_cancel_requested(task)
                     whisper_by_page[page.page] = whisper_result
@@ -2467,10 +3775,10 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                             f"所选 Whisper {whisper_result['requested_model']} 未缓存或无法加载，"
                             f"已自动降级为本机缓存的 {whisper_result['model']}"
                         )
-                if subtitle_outcome is not None and subtitle_outcome.pages:
+                if bili_outcome is not None and bili_outcome.pages:
                     merged_segments, language = merge_bilibili_pages(
-                        subtitle_outcome.pages,
-                        dict(subtitle_outcome.subtitle_by_page),
+                        bili_outcome.pages,
+                        dict(bili_outcome.subtitle_by_page),
                         whisper_by_page,
                     )
                 else:
@@ -2517,13 +3825,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 retry_media_path = media_path
                 raise_if_cancel_requested(task)
                 note_api_fallback()
-                set_progress(
-                    task,
-                    4,
-                    "语音转写",
-                    38,
-                    f"正在加载 {request.whisper_model}（未缓存时可能下载模型）",
-                )
+                set_progress(task, 4, "语音转写", 38, transcribe_start_message(request))
                 whisper_result = await run_transcription(
                     media_path,
                     request.whisper_model,
@@ -2531,18 +3833,15 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                     title,
                     task.get("_cancel_event"),
                     progress_callback=transcribe_progress_reporter(
-                        task, request.whisper_model
+                        task, asr_display_name(request)
                     ),
+                    asr_config=request.asr_config,
                 )
                 raise_if_cancel_requested(task)
                 transcript_result = {
                     "segments": whisper_result["segments"],
                     "language": whisper_result["language"],
-                    "source": (
-                        "paraformer"
-                        if request.whisper_model == "paraformer-zh"
-                        else "faster_whisper"
-                    ),
+                    "source": asr_source_label(request),
                 }
                 if not info.get("duration"):
                     info["duration"] = whisper_result["duration"]
@@ -2569,6 +3868,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
             task["logs"].append(f"转写内容异常：{suspicion}")
             can_fallback = (
                 retry_media_path is not None
+                and not online_asr.is_online_provider(request.asr_config.provider)
                 and request.whisper_model != "paraformer-zh"
                 and paraformer_transcriber.core_ready()
             )
@@ -2617,8 +3917,8 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
         await write_transcript_files(task_id, segments, transcript_result)
         if (
             transcript_result["source"] in {"faster_whisper", "paraformer"}
-            and quality["insufficient"]
-        ):
+            or str(transcript_result["source"]).startswith("online_")
+        ) and quality["insufficient"]:
             stage = "调用大模型" if request.output == "note" else "返回转录"
             raise RuntimeError(
                 f"可识别语音覆盖过低，已在{stage}前停止。源视频可能被静音、替换、"
@@ -2673,22 +3973,116 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
             return
 
         screenshots: list[Path] = []
-        if request.include_screenshots:
-            set_progress(task, 5, "提取截图", 50, "正在提取低清预览截图")
-            video_path = (
-                Path(uploaded_path)
-                if is_local
-                else await video_processor.download_preview_video(
-                    source_url or "", task_id, cookie, should_abort=should_abort,
-                    notes=fallback_notes,
+        screenshot_mode = request.screenshot_mode
+        screenshot_interval = request._effective_screenshot_interval()
+        shot_state = read_shot_state(task_id)
+        shot_state["mode"] = screenshot_mode
+        if screenshot_mode in {"interval", "locate"} and source_kind == VideoSource.BILIBILI and not is_local:
+            # 未登录时平台只下发 480P，高档位会静默降级——提前探测一次，把提示挂到面板和日志上
+            _, login_warning = await asyncio.to_thread(
+                video_processor.bili_login_state, bili_cookie
+            )
+        else:
+            login_warning = ""
+        if screenshot_mode == "locate" and not is_local:
+            # 定位档：生成时登记来源并立即在后台自动下载所选清晰度的素材源，
+            # 面板显示下载进度，就绪后即可点正文块插图（用户 2026-12-11 要求自动下载）。
+            expected_duration = float(info.get("duration") or 0)
+            shot_state["quality"] = request.screenshot_quality
+            shot_state["source"].update(
+                kind="url",
+                url=source_url or None,
+                path=None,
+                duration=round(expected_duration, 1) or None,
+                width=None,
+                height=None,
+                ready=False,
+                progress=1,
+                error=None,
+                downloaded=False,
+            )
+            if login_warning:
+                shot_state["source"]["warning"] = login_warning
+            if expected_duration:
+                shot_state.setdefault("baseline_duration", round(expected_duration, 1))
+            write_shot_state(task_id, shot_state)
+            if source_url:
+                task["logs"].append(
+                    f"正在自动下载截图素材源（清晰度：{request.screenshot_quality}）"
                 )
+                await _start_shot_download(
+                    task_id, source_url, request.screenshot_quality, bili_cookie
+                )
+            else:
+                task["logs"].append("截图素材源已登记，可在结果区手动下载")
+        elif screenshot_mode in {"interval", "locate"}:
+            step_hint = (
+                "正在提取截图"
+                if screenshot_mode == "interval"
+                else "正在准备截图素材源"
             )
+            set_progress(task, 5, "提取截图", 50, step_hint)
+            if is_local:
+                video_path = Path(uploaded_path)
+                source_kind = "file"
+            else:
+                video_path = await video_processor.download_preview_video(
+                    source_url or "", task_id, cookie, should_abort=should_abort,
+                    notes=fallback_notes, quality=request.screenshot_quality,
+                )
+                source_kind = "preview"
             note_api_fallback()
-            screenshots = await video_processor.extract_frames(
-                video_path, task_id, request.screenshot_interval, should_abort
-            )
+            if screenshot_mode == "interval":
+                screenshots = await video_processor.extract_frames(
+                    video_path,
+                    task_id,
+                    screenshot_interval,
+                    should_abort,
+                    request.screenshot_quality,
+                )
+            else:
+                # 定位档只准备素材源：取帧变成「点某块」时的按需动作（方案 §6 解耦）
+                screenshots = []
             raise_if_cancel_requested(task)
-            task["logs"].append(f"已提取 {len(screenshots)} 张截图")
+            duration_value = await video_processor.media_duration(video_path)
+            signature = await video_processor.timeline_signature(video_path)
+            dimensions = await asyncio.to_thread(
+                video_processor.media_dimensions, video_path
+            )
+            shot_state["quality"] = request.screenshot_quality
+            shot_state["source"].update(
+                kind=source_kind,
+                url=None if is_local else (source_url or None),
+                path=video_path.name,
+                duration=round(duration_value, 1),
+                width=dimensions[0] if dimensions else None,
+                height=dimensions[1] if dimensions else None,
+                ready=True,
+                progress=100,
+                error=None,
+                downloaded=True,
+                warning=login_warning or None,
+            )
+            if signature:
+                shot_state["timeline_signature"] = signature
+            if duration_value:
+                shot_state["baseline_duration"] = round(duration_value, 1)
+            write_shot_state(task_id, shot_state)
+            task["logs"].append(
+                f"已提取 {len(screenshots)} 张截图"
+                if screenshot_mode == "interval"
+                else "素材源已就绪，可在笔记里按块插入截图"
+            )
+        else:
+            write_shot_state(task_id, shot_state)
+        task["screenshot_count"] = len(screenshots)
+        update_screenshot_manifest(
+            task_id,
+            mode=screenshot_mode,
+            quality=request.screenshot_quality,
+            interval_used=screenshot_interval,
+            count=len(screenshots),
+        )
 
         transcript_characters = int(quality.get("characters") or 0)
         duration_seconds = float(info.get("duration") or 0)
@@ -2763,8 +4157,12 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
             cleaned = redact_secrets(warning, api_key)
             if cleaned not in task["logs"]:
                 task["logs"].append(cleaned)
+        info["transcript_source"] = transcript_result["source"]
         summary = add_note_header_metadata(summary, title, info)
-        if screenshots:
+        # 定时档沿用 1.4.8 行为：把定时截图挂在正文末尾当图廊。
+        # 定位档的截图只是素材，由点行截图（P3）按块就近插入，不再一次性堆在尾部
+        # ——用户反馈「没点定位却生成一堆截图附在笔记后」就是这里来的。
+        if screenshots and screenshot_mode == "interval" and request.attach_gallery:
             summary += "\n\n## 视频截图\n\n" + "\n\n".join(
                 f"![截图 {index}](./{FRAMES_DIR_NAME}/{path.name})"
                 for index, path in enumerate(screenshots, start=1)
@@ -3034,6 +4432,9 @@ def add_note_header_metadata(summary: str, title: str, info: dict[str, Any]) -> 
         metadata.append(f"播放：{view_count:,}")
     if like_count > 0:
         metadata.append(f"点赞：{like_count:,}")
+    transcript_source = str(info.get("transcript_source") or "").strip()
+    if transcript_source:
+        metadata.append(f"转写源：`{transcript_source_label(transcript_source)}`")
     if not metadata:
         return value or heading
     metadata_block = "> " + " · ".join(metadata)
@@ -3052,7 +4453,7 @@ def strip_model_metadata_block(body: str) -> str:
     while index < len(lines) and not lines[index].strip():
         index += 1
     start = index
-    metadata_labels = ("作者", "UP主", "发布时间", "时长", "播放", "点赞", "文字来源")
+    metadata_labels = ("作者", "UP主", "发布时间", "时长", "播放", "点赞", "转写源")
     removed = 0
     while index < len(lines):
         line = lines[index].strip().lstrip("> ")
@@ -3170,6 +4571,29 @@ def archive_note(
         return candidate
     except OSError:
         return None
+
+
+def sync_archive_note(task_id: str, markdown: str) -> None:
+    """笔记里插图/删图后，把归档副本同步成最新的正文（不新建副本、不加序号）。"""
+    try:
+        manifest = read_task_manifest(task_id)
+    except (ValueError, OSError):
+        return
+    artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
+    target = ""
+    if isinstance(artifacts, dict):
+        target = str(artifacts.get("archived_path") or "")
+    if not target and isinstance(manifest, dict):
+        target = str(manifest.get("archived_path") or "")
+    if not target:
+        return
+    path = Path(target)
+    if not path.is_absolute():
+        path = WORKSPACE_DIR / path
+    try:
+        path.write_text(rewrite_note_image_refs(markdown, f"../{task_id}/"), encoding="utf-8")
+    except OSError:
+        return
 
 
 def restore_tasks_from_workspace() -> None:

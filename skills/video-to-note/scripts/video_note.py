@@ -448,8 +448,22 @@ def main() -> None:
     parser.add_argument("--base-url", default=None, help="custom 供应商的接口地址")
     parser.add_argument("--custom-model", default=None, help="custom 供应商的模型名")
     parser.add_argument("--whisper-model", default="base", help="本地转写模型（默认 base）")
-    parser.add_argument("--include-screenshots", action="store_true", help="提取视频截图")
-    parser.add_argument("--screenshot-interval", type=int, default=30)
+    parser.add_argument(
+        "--source-preference",
+        choices=["auto", "up_subtitle", "platform_subtitle", "ai_subtitle", "asr"],
+        default=None,
+        help="转写起点：auto=自动（默认）/ up_subtitle=导入字幕 / platform_subtitle=平台字幕"
+        " / ai_subtitle=AI字幕 / asr=音频ASR（省略等于 auto）",
+    )
+    parser.add_argument("--include-screenshots", action="store_true",
+                        help="提取视频截图（等价于 --screenshot-mode interval，保留兼容）")
+    parser.add_argument("--screenshot-mode", choices=["off", "locate", "interval"], default="off",
+                        help="off=不截图（默认）/ interval=定时截图 / locate=只准备素材源，"
+                             "之后在网页里逐块点图")
+    parser.add_argument("--screenshot-quality", choices=["preview", "readable", "sharp"],
+                        default="readable", help="清晰度：preview=360p / readable=720p / sharp=1080p")
+    parser.add_argument("--screenshot-interval", type=int, default=None,
+                        help="截图间隔秒数（5-300），仅 interval 档使用；省略按 30")
     parser.add_argument("--wait", type=int, default=1800, help="最长等待秒数（默认 1800）")
     parser.add_argument("--out", default=None, help="把笔记写入该 Markdown 文件")
     parser.add_argument(
@@ -467,12 +481,14 @@ def main() -> None:
     if args.provider == "custom" and not (args.base_url and args.custom_model):
         die("custom 供应商需要 --base-url 和 --custom-model")
     transcript_only = args.transcript_only
+    # --include-screenshots 是旧写法，等价于 --screenshot-mode interval
+    screenshot_mode = "interval" if args.include_screenshots else args.screenshot_mode
     if transcript_only and (
-        args.api_key.strip() or args.provider or args.include_screenshots
+        args.api_key.strip() or args.provider or screenshot_mode != "off"
     ):
         die(
             "--transcript-only 全程不调用大模型，也不做截图："
-            "--api-key/--provider/--include-screenshots 都不需要。"
+            "--api-key/--provider/--screenshot-mode/--include-screenshots 都不需要。"
             "去掉这些参数，或去掉 --transcript-only 改走笔记模式。"
         )
 
@@ -488,6 +504,8 @@ def main() -> None:
             "processing_mode": "restart" if args.no_reuse else "reuse",
             "whisper_model": args.whisper_model,
         }
+        if args.source_preference:
+            payload["source_preference"] = args.source_preference
     else:
         endpoint = "/api/summarize"
         api_key = resolve_api_key(args)
@@ -512,10 +530,17 @@ def main() -> None:
             "prefer_subtitles": True,
             "processing_mode": "restart",
             "whisper_model": args.whisper_model,
-            "include_screenshots": args.include_screenshots,
-            "screenshot_interval": max(5, min(300, args.screenshot_interval)),
+            "include_screenshots": screenshot_mode != "off",
+            "screenshot_mode": screenshot_mode,
+            "screenshot_quality": args.screenshot_quality,
+            "screenshot_interval": (
+                max(5, min(300, args.screenshot_interval or 30))
+                if screenshot_mode == "interval" else None
+            ),
             "llm_config": llm_config,
         }
+        if args.source_preference:
+            payload["source_preference"] = args.source_preference
 
     if source_path.is_file():
         payload["upload_task_id"] = upload_file(base, source_path)

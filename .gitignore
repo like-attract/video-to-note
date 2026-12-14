@@ -48,3 +48,4 @@ Thumbs.db
 /sopath.txt
 # ZCode 的索引排除清单（本机工具配置，勿提交）
 /.zcodeignore
+.workbuddy-ai

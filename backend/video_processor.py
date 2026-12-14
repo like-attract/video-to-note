@@ -21,9 +21,24 @@ import yt_dlp
 
 from .download import download_to_file
 from .transcript import TranscriptSegment, parse_subtitle_payload
+from .vision_locator import locate_and_crop, resize_to_profile, resolve_profile
 
 # 截图目录名会被写进笔记正文的相对引用（./frames/xxx.jpg），改它等于让历史笔记和导出包里的截图全部失效
 FRAMES_DIR_NAME = "frames"
+
+# 素材源清晰度档：决定下载哪一路视频流（P2 §5.2 / §6.3）
+SHOT_QUALITY_LEVELS = ("preview", "readable", "sharp")
+
+# 各档的 yt-dlp format 串与 B 站 dash 回退的最低高度
+SHOT_QUALITY_FORMATS = {
+    # 只取视频轨：截图不需要音轨，避免 yt-dlp 调 ffmpeg 合并（本机与打包环境都可能没有 ffmpeg）
+    "preview": "worstvideo[height>=360]/worstvideo/worst",
+    "readable": "bestvideo[height<=720]/bestvideo",
+    "sharp": "bestvideo[height<=1080]/bestvideo",
+}
+SHOT_QUALITY_MIN_HEIGHTS = {"preview": 360, "readable": 720, "sharp": 1080}
+# playurl 的 qn：16=360P、32=480P、64=720P、80=1080P；不传时服务端默认 32（480P）
+SHOT_QUALITY_QN = {"preview": 16, "readable": 64, "sharp": 80}
 
 
 class VideoSource(str, Enum):
@@ -269,8 +284,15 @@ class VideoProcessor:
         url: str,
         info: dict[str, Any],
         cookie: dict[str, str] | None = None,
+        allow_sources: Sequence[str] | None = None,
     ) -> SubtitleResult | None:
-        for language, track, source in self._subtitle_candidates(info):
+        """按优先级取第一段可用字幕。
+
+        allow_sources：在候选**产出端**过滤字幕轨（platform_subtitle /
+        platform_auto_caption）。「起点=平台字幕」时只放行人工字幕，
+        「起点=AI字幕」时只放行自动字幕；None = 不过滤（auto 档）。
+        """
+        for language, track, source in self._subtitle_candidates(info, allow_sources):
             try:
                 if track.get("data") is not None:
                     payload = str(track["data"])
@@ -558,6 +580,29 @@ class VideoProcessor:
         return headers
 
     @classmethod
+    def bili_login_state(cls, cookie: dict[str, str] | None) -> tuple[bool, str]:
+        """探测 B 站登录态：匿名请求只能拿到 480P 及以下，高档位会静默降级。
+
+        返回 (是否已登录, 需要展示给用户的提示)。探测本身失败时不拦下载。
+        """
+        try:
+            request = urllib.request.Request(
+                "https://api.bilibili.com/x/web-interface/nav",
+                headers=cls._bili_headers(cookie),
+            )
+            with urllib.request.urlopen(request, timeout=8) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            return True, ""
+        data = payload.get("data") or {}
+        if payload.get("code") == -101 or not data.get("isLogin"):
+            return False, (
+                "B 站登录态已失效或未导入：未登录时平台只下发 480P 及以下，"
+                "请在左侧点「重新扫码（换账号）」导入凭据后再下载高清素材"
+            )
+        return True, ""
+
+    @classmethod
     def _resolve_bili_short_url(cls, url: str) -> str:
         """展开 b23.tv 短链（只取重定向目标，不拉页面，避开视频页风控）。"""
         if "b23.tv" not in (urlparse(url).hostname or ""):
@@ -690,10 +735,14 @@ class VideoProcessor:
         should_abort: Callable[[], bool] | None = None,
         notes: list[str] | None = None,
         reason: str | None = None,
+        min_height: int = 360,
+        quality: str | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        keep_partial: bool = False,
     ) -> Path:
         """风控/网络失败回退下载：playurl 取 dash 流直链（kind=audio / video）。
 
-        音频取带宽最高的 dash.audio；预览取高度 >=360 中最小的一路 video。
+        音频取带宽最高的 dash.audio；预览取高度 >= min_height 中最低的一路 video。
         拿不到 dash 时退到 durl（完整 mp4，体积大但转写/截图都能用）。
         """
         key, pages = self._bilibili_play_pages(url, cookie)
@@ -702,7 +751,10 @@ class VideoProcessor:
         wanted = _page_requested(url)
         page = next((item for item in pages if item["page"] == wanted), pages[0])
         identifiers = self._bili_view_cache.get(key) or {}
-        params: dict[str, Any] = {"cid": page["cid"], "fnval": 16}
+        # fnval=4048 才允许服务端下发 720P/1080P；不给 qn 时 playurl 恒返回 480P
+        params: dict[str, Any] = {"cid": page["cid"], "fnval": 4048, "fourk": 0}
+        if quality and quality in SHOT_QUALITY_QN:
+            params["qn"] = SHOT_QUALITY_QN[quality]
         if identifiers.get("bvid"):
             params["bvid"] = identifiers["bvid"]
         else:
@@ -726,7 +778,7 @@ class VideoProcessor:
                 ),
             )
             acceptable = [
-                item for item in by_quality if int(item.get("height") or 0) >= 360
+                item for item in by_quality if int(item.get("height") or 0) >= min_height
             ]
             ordered = acceptable or by_quality[::-1]
         candidates: list[str] = []
@@ -757,6 +809,8 @@ class VideoProcessor:
                     cookie,
                     user_agent=self.BILI_USER_AGENT,
                     should_abort=should_abort,
+                    progress_callback=progress,
+                    keep_partial=keep_partial,
                 )
             except asyncio.CancelledError:
                 raise
@@ -849,30 +903,49 @@ class VideoProcessor:
         cookie: dict[str, str] | None = None,
         should_abort: Callable[[], bool] | None = None,
         notes: list[str] | None = None,
+        quality: str = "preview",
+        progress: Callable[[int, int], None] | None = None,
     ) -> Path:
-        task_dir = self._task_dir(task_id)
+        """下载截图素材视频。quality 决定清晰度档（preview/readable/sharp）。
 
-        def _abort_hook(_status: dict[str, Any]) -> None:
+        文件名按档位区分（shot_<quality>.<ext>），切换档位时旧文件保留，
+        由面板的「清理旧预览」按钮回收。progress(已下载, 总字节) 用于面板进度条。
+        """
+        if quality not in SHOT_QUALITY_FORMATS:
+            raise ValueError(f"未知的清晰度档：{quality}")
+        notes_list = notes if notes is not None else []
+        if self.detect_source(url) == VideoSource.BILIBILI:
+            _logged_in, warning = await asyncio.to_thread(self.bili_login_state, cookie)
+            if warning and warning not in notes_list:
+                notes_list.append(warning)
+        task_dir = self._task_dir(task_id)
+        stem = f"shot_{quality}"
+        format_selector = SHOT_QUALITY_FORMATS[quality]
+
+        def _abort_hook(status: dict[str, Any]) -> None:
             if should_abort is not None and should_abort():
                 raise asyncio.CancelledError("任务已取消")
+            if progress is not None and status.get("status") == "downloading":
+                total = status.get("total_bytes") or status.get("total_bytes_estimate")
+                progress(int(status.get("downloaded_bytes") or 0), int(total or 0))
 
         def _download() -> Path:
             try:
                 extra: dict[str, Any] = {}
-                if should_abort is not None:
+                if should_abort is not None or progress is not None:
                     extra["progress_hooks"] = [_abort_hook]
                 with self._ydl(
                     cookie,
                     cookie_domain=self._cookie_domain_for_url(url),
-                    format="worstvideo[height>=360]/bestvideo[height<=720]/worst",
-                    outtmpl=str(task_dir / "preview.%(ext)s"),
+                    format=format_selector,
+                    outtmpl=str(task_dir / f"{stem}.%(ext)s"),
                     noplaylist=True,
                     **extra,
                 ) as ydl:
                     ydl.extract_info(url, download=True)
                 matches = [
                     item
-                    for item in task_dir.glob("preview.*")
+                    for item in task_dir.glob(f"{stem}.*")
                     if item.suffix not in {".part", ".ytdl"}
                 ]
                 if matches:
@@ -888,12 +961,16 @@ class VideoProcessor:
                     try:
                         return self._download_bilibili_media_via_api(
                             url,
-                            task_dir / "preview.m4s",
+                            task_dir / f"{stem}.m4s",
                             cookie,
                             "video",
                             should_abort,
                             notes,
                             reason=reason,
+                            min_height=SHOT_QUALITY_MIN_HEIGHTS[quality],
+                            quality=quality,
+                            progress=progress,
+                            keep_partial=True,
                         )
                     except asyncio.CancelledError:
                         raise
@@ -909,9 +986,34 @@ class VideoProcessor:
             media_url = info.get("_douyin_video_url")
             if not media_url:
                 raise RuntimeError("抖音未返回可下载视频地址")
-            return self._download_direct_media(media_url, task_dir / "preview.mp4", url, cookie)
+            return self._download_direct_media(
+                media_url,
+                task_dir / f"{stem}.mp4",
+                url,
+                cookie,
+                progress_callback=progress,
+                keep_partial=True,
+            )
 
         return await asyncio.to_thread(_download)
+
+    @staticmethod
+    def media_dimensions(source: Path) -> tuple[int, int] | None:
+        """读视频轨宽高（PyAV）；读不到（纯音频/损坏）返回 None。"""
+        try:
+            import av  # 截图/探测复用同一依赖，未安装时静默退回
+        except ImportError:
+            return None
+        try:
+            with av.open(str(source)) as container:
+                stream = next(
+                    (item for item in container.streams if item.type == "video"), None
+                )
+                if stream is None or not stream.width or not stream.height:
+                    return None
+                return int(stream.width), int(stream.height)
+        except Exception:
+            return None
 
     @staticmethod
     def extract_audio_track(source: Path, target: Path) -> Path | None:
@@ -965,11 +1067,32 @@ class VideoProcessor:
         task_id: str,
         interval: int,
         should_abort: Callable[[], bool] | None = None,
+        quality: str = "readable",
     ) -> list[Path]:
         if interval <= 0:
             return []
         return await asyncio.to_thread(
-            self._extract_frames_sync, video_path, task_id, interval, should_abort
+            self._extract_frames_sync, video_path, task_id, interval, should_abort, quality
+        )
+
+    async def extract_located_frames(
+        self,
+        video_path: Path,
+        task_id: str,
+        moments: Sequence[float],
+        should_abort: Callable[[], bool] | None = None,
+        quality: str = "readable",
+    ) -> list[Path]:
+        """定位档：只在给定时间点取帧，并裁成"文字带"小图（确定性规则，不跑 OCR）。"""
+        if not moments:
+            return []
+        return await asyncio.to_thread(
+            self._extract_located_frames_sync,
+            video_path,
+            task_id,
+            list(moments),
+            should_abort,
+            quality,
         )
 
     def _extract_frames_sync(
@@ -978,6 +1101,7 @@ class VideoProcessor:
         task_id: str,
         interval: int,
         should_abort: Callable[[], bool] | None = None,
+        quality: str = "readable",
     ) -> list[Path]:
         try:
             import av
@@ -986,6 +1110,7 @@ class VideoProcessor:
 
         frames_dir = self._task_dir(task_id) / FRAMES_DIR_NAME
         frames_dir.mkdir(exist_ok=True)
+        _, jpeg_quality = resolve_profile(quality)
         paths: list[Path] = []
         with av.open(str(video_path)) as container:
             if not container.streams.video:
@@ -996,14 +1121,192 @@ class VideoProcessor:
             for timestamp in range(0, int(duration) + 1, interval):
                 if should_abort is not None and should_abort():
                     raise asyncio.CancelledError("任务已取消")
+                # seek(backward=True) 只保证落在目标时间**之前**的关键帧上，
+                # 直接取下一帧会拿到上一个 GOP 的画面（长视频里能差出好几秒，
+                # 用户看到的就是"60s 的截图其实是 54s 的画面"）。这里向前解码
+                # 到 pts >= 目标时间为止，保证文件名里的秒数与画面一致。
                 container.seek(int(timestamp * av.time_base), backward=True)
+                frame = next(container.decode(video=0), None)
+                while frame is not None and float(frame.time or 0) + 0.05 < timestamp:
+                    frame = next(container.decode(video=0), None)
+                if frame is None:
+                    continue
+                image = resize_to_profile(frame.to_image(), quality)
+                path = frames_dir / f"frame_{len(paths):04d}_{timestamp}s.jpg"
+                image.save(path, quality=jpeg_quality)
+                paths.append(path)
+        return paths
+
+    def _extract_located_frames_sync(
+        self,
+        video_path: Path,
+        task_id: str,
+        moments: Sequence[float],
+        should_abort: Callable[[], bool] | None = None,
+        quality: str = "readable",
+    ) -> list[Path]:
+        try:
+            import av
+        except ImportError as exc:
+            raise RuntimeError("PyAV is required to extract screenshots") from exc
+
+        frames_dir = self._task_dir(task_id) / FRAMES_DIR_NAME
+        frames_dir.mkdir(exist_ok=True)
+        _, jpeg_quality = resolve_profile(quality)
+        paths: list[Path] = []
+        with av.open(str(video_path)) as container:
+            if not container.streams.video:
+                return []
+            for timestamp in moments:
+                if should_abort is not None and should_abort():
+                    raise asyncio.CancelledError("任务已取消")
+                seconds = max(0.0, float(timestamp))
+                container.seek(int(seconds * av.time_base), backward=True)
                 frame = next(container.decode(video=0), None)
                 if frame is None:
                     continue
-                path = frames_dir / f"frame_{len(paths):04d}_{timestamp}s.jpg"
-                frame.to_image().save(path, quality=82)
+                image, _region = locate_and_crop(frame.to_image())
+                image = resize_to_profile(image, quality)
+                path = frames_dir / f"shot_{len(paths):04d}_{int(seconds)}s.jpg"
+                image.save(path, quality=jpeg_quality)
                 paths.append(path)
         return paths
+
+    async def extract_frame_at(
+        self,
+        video_path: Path,
+        task_id: str,
+        seconds: float,
+        quality: str = "readable",
+    ) -> Path | None:
+        """在指定秒数取一帧存为 frames/shot_<N>s.jpg（定位截图用）。"""
+        return await asyncio.to_thread(
+            self._extract_frame_at_sync, video_path, task_id, seconds, quality
+        )
+
+    def _extract_frame_at_sync(
+        self,
+        video_path: Path,
+        task_id: str,
+        seconds: float,
+        quality: str = "readable",
+    ) -> Path | None:
+        try:
+            import av
+        except ImportError as exc:
+            raise RuntimeError("PyAV is required to extract screenshots") from exc
+
+        frames_dir = self._task_dir(task_id) / FRAMES_DIR_NAME
+        frames_dir.mkdir(exist_ok=True)
+        _, jpeg_quality = resolve_profile(quality)
+        target = max(0.0, float(seconds))
+        with av.open(str(video_path)) as container:
+            if not container.streams.video:
+                return None
+            container.seek(int(target * av.time_base), backward=True)
+            frame = next(container.decode(video=0), None)
+            while frame is not None and float(frame.time or 0) + 0.05 < target:
+                frame = next(container.decode(video=0), None)
+            if frame is None:
+                return None
+            image = resize_to_profile(frame.to_image(), quality)
+            path = frames_dir / f"shot_{int(target)}s.jpg"
+            # 同一秒重复截图时覆盖，避免 panel 里出现同名重复项
+            image.save(path, quality=jpeg_quality)
+            return path
+
+    async def media_duration(self, video_path: Path) -> float:
+        """容器时长（秒），取不到返回 0。"""
+        return await asyncio.to_thread(self._media_duration_sync, video_path)
+
+    @staticmethod
+    def _media_duration_sync(video_path: Path) -> float:
+        try:
+            import av
+        except ImportError:
+            return 0.0
+        try:
+            with av.open(str(video_path)) as container:
+                if container.duration:
+                    return float(container.duration) / av.time_base
+                if container.streams.video:
+                    return float(
+                        container.streams.video[0].duration or 0
+                    ) * float(container.streams.video[0].time_base or 1)
+                return 0.0
+        except Exception:
+            return 0.0
+
+    async def timeline_signature(self, video_path: Path) -> dict[str, Any] | None:
+        """时间轴指纹：时长 + 前 10 秒音频能量（10 桶 RMS，0-100）。
+
+        换素材源时用它判断"是不是同一条视频"；拿不到音轨时返回 None，
+        调用方视为"无法比对"，不阻断操作。
+        """
+        return await asyncio.to_thread(self._timeline_signature_sync, video_path)
+
+    @staticmethod
+    def _timeline_signature_sync(video_path: Path) -> dict[str, Any] | None:
+        try:
+            import av
+        except ImportError:
+            return None
+        try:
+            with av.open(str(video_path)) as container:
+                duration = (
+                    float(container.duration) / av.time_base
+                    if container.duration
+                    else 0.0
+                )
+                audio = next((s for s in container.streams if s.type == "audio"), None)
+                if audio is None:
+                    return None
+                resampler = av.AudioResampler(format="s16", layout="mono", rate=8000)
+                bucket_energy = [0.0] * 10
+                counts = [0] * 10
+                collected = 0
+                limit = 8000 * 10  # 前 10 秒
+                for frame in container.decode(audio):
+                    if collected >= limit:
+                        break
+                    for resampled in resampler.resample(frame):
+                        samples = resampled.to_ndarray().reshape(-1)
+                        for value in samples:
+                            if collected >= limit:
+                                break
+                            index = min(9, collected // 8000)
+                            bucket_energy[index] += float(value) ** 2
+                            counts[index] += 1
+                            collected += 1
+                rms = [
+                    min(
+                        100,
+                        int(round((bucket_energy[i] / counts[i]) ** 0.5 / 32768 * 100)),
+                    )
+                    if counts[i]
+                    else 0
+                    for i in range(10)
+                ]
+            return {"duration": round(duration, 1), "audio": rms}
+        except Exception:
+            return None
+
+    @staticmethod
+    def signatures_match(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool | None:
+        """同一条视频 → True；明显不同 → False；无法判断 → None。"""
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            return None
+        duration_a = float(a.get("duration") or 0)
+        duration_b = float(b.get("duration") or 0)
+        if duration_a and duration_b and abs(duration_a - duration_b) > 3:
+            return False
+        audio_a = a.get("audio") or []
+        audio_b = b.get("audio") or []
+        if len(audio_a) != len(audio_b) or not any(audio_a) or not any(audio_b):
+            return None
+        diffs = [abs(int(x) - int(y)) for x, y in zip(audio_a, audio_b)]
+        mean_diff = sum(diffs) / len(diffs)
+        return mean_diff < 12
 
     async def cleanup(self, task_id: str) -> None:
         task_dir = self.work_dir / task_id
@@ -1167,6 +1470,8 @@ class VideoProcessor:
         cookie: dict[str, str] | None,
         user_agent: str | None = None,
         should_abort: Callable[[], bool] | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
+        keep_partial: bool = False,
     ) -> Path:
         headers = {"User-Agent": user_agent or self.DOUYIN_USER_AGENT, "Referer": referer}
         # B 站 CDN 要带 B 站凭据；抖音走自己的会话字段
@@ -1192,10 +1497,13 @@ class VideoProcessor:
                 cancel_event=_AbortFlag(),
                 attempts=3,
                 timeout=60,
+                progress_callback=progress_callback,
             )
         except asyncio.CancelledError:
-            # 用户取消时丢掉半成品；网络中断留下的 .part 则保留给下一次续传
-            target.with_name(target.name + ".part").unlink(missing_ok=True)
+            if not keep_partial:
+                # 生成音频被取消时不留半文件，避免被 audio.* 扫描误当成完整音频；
+                # 截图素材源（keep_partial=True）则保留 .part，供暂停后续传
+                target.with_name(target.name + ".part").unlink(missing_ok=True)
             raise
         if not ok:
             raise RuntimeError(f"媒体直连下载失败：{error}")
@@ -1209,7 +1517,8 @@ class VideoProcessor:
 
     @staticmethod
     def _subtitle_candidates(
-        info: dict[str, Any]
+        info: dict[str, Any],
+        allow_sources: Sequence[str] | None = None,
     ) -> Iterator[tuple[str, dict[str, Any], str]]:
         language_preferences = (
             "zh-hans",
@@ -1245,8 +1554,11 @@ class VideoProcessor:
                     for extension in format_preferences:
                         for entry in entries:
                             has_content = entry.get("url") or entry.get("data") is not None
-                            if has_content and entry.get("ext", "").lower() == extension:
-                                yield language, entry, selected_source
+                            if not has_content or entry.get("ext", "").lower() != extension:
+                                continue
+                            if allow_sources is not None and selected_source not in allow_sources:
+                                continue
+                            yield language, entry, selected_source
 
     @staticmethod
     def _download_text(

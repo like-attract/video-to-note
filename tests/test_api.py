@@ -126,7 +126,7 @@ def test_health_and_frontend_are_served() -> None:
     client = TestClient(main.app)
     health = client.get("/api/health")
     assert health.status_code == 200
-    assert health.json()["version"] == "1.4.8"
+    assert health.json()["version"] == "1.5.0"
     assert health.json()["version"] == launcher.VERSION
     assert health.json()["service"] == "VideoToNo"
     assert health.json()["mode"] == "dev"  # 测试进程非打包；打包版应报 portable
@@ -687,7 +687,7 @@ async def test_subtitle_import_skips_download_and_transcription(
     assert submit.status_code == 200
     request = captured[0]
     # 没有媒体可抽帧：勾选状态在提交处就被否掉，不留到第 5 步再报"没有视频"
-    assert request.include_screenshots is False
+    assert request.screenshot_mode == "off"
     assert main.tasks[upload_task_id]["subtitle_import"] is True
 
     async def never_called(*args, **kwargs):
@@ -1199,7 +1199,9 @@ async def test_pipeline_writes_frame_refs_that_exist_on_disk(
     async def fake_preview(*args, **kwargs):
         return tmp_path / task_id / "preview.mp4"
 
-    async def fake_extract_frames(video_path, target_task_id, interval, should_abort=None):
+    async def fake_extract_frames(
+        video_path, target_task_id, interval, should_abort=None, quality="readable"
+    ):
         frames_dir = tmp_path / target_task_id / "frames"
         frames_dir.mkdir(exist_ok=True)
         paths = []
@@ -1216,6 +1218,20 @@ async def test_pipeline_writes_frame_refs_that_exist_on_disk(
 
         download_preview_video = fake_preview
         extract_frames = staticmethod(fake_extract_frames)
+
+        async def media_duration(self, path):
+            return 30.0
+
+        @staticmethod
+        def media_dimensions(path):
+            return (810, 480)
+
+        @staticmethod
+        def bili_login_state(cookie):
+            return (True, "")
+
+        async def timeline_signature(self, path):
+            return None
 
     class FakeSummarizer:
         def __init__(self, **kwargs):
@@ -1242,13 +1258,99 @@ async def test_pipeline_writes_frame_refs_that_exist_on_disk(
     await main.process_video_task(task_id, request)
 
     task = main.tasks[task_id]
-    assert task["status"] == "completed"
+    assert task["status"] == "completed", (task.get("error"), task.get("logs", [])[-4:])
     assert task["result"]["screenshot_count"] == 2
     note = (tmp_path / task_id / "notes.md").read_text(encoding="utf-8")
     assert "./frames/frame_0000_0s.jpg" in note
     assert "./images/" not in note
     archived = Path(task["result"]["archived_path"]).read_text(encoding="utf-8")
     assert f"../{task_id}/frames/frame_0001_30s.jpg" in archived
+
+
+@pytest.mark.asyncio
+async def test_pipeline_locate_mode_auto_downloads_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """定位档生成后在后台自动下载所选清晰度的素材源，面板直接进入下载进度。"""
+    task_id = "locate-task"
+    old_task_id = "old-locate-task"
+    (tmp_path / task_id).mkdir()
+    (tmp_path / old_task_id).mkdir()
+    (tmp_path / old_task_id / "transcript.json").write_text(
+        '{"language":"zh","source":"faster_whisper","segments":'
+        '[{"start":0,"end":12,"text":"定位档生成时自动下载素材"}]}',
+        encoding="utf-8",
+    )
+    downloaded: list[str] = []
+
+    async def fake_preview(url, target_task_id, cookie=None, **kwargs):
+        downloaded.append(str(url))
+        return tmp_path / target_task_id / "preview.mp4"
+
+    class FakeProcessor:
+        @staticmethod
+        def detect_source(*args, **kwargs):
+            return main.VideoSource.BILIBILI
+
+        async def download_preview_video(self, url, target_task_id, cookie=None, **kwargs):
+            downloaded.append(str(url))
+            return tmp_path / target_task_id / "preview.mp4"
+
+        async def media_duration(self, path):
+            return 30.0
+
+        @staticmethod
+        def media_dimensions(path):
+            return (810, 480)
+
+        @staticmethod
+        def bili_login_state(cookie):
+            return (True, "")
+
+        async def timeline_signature(self, path):
+            return None
+
+        @staticmethod
+        def signatures_match(a, b):
+            return None
+
+    class FakeSummarizer:
+        def __init__(self, **kwargs):
+            pass
+
+        def describe_effort(self, reasoning_effort: str, style: str) -> str:
+            return reasoning_effort
+
+        async def generate_summary(self, *args, **kwargs):
+            return "# 定位档笔记"
+
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(main, "video_processor", FakeProcessor())
+    monkeypatch.setattr(main, "LLMSummarizer", FakeSummarizer)
+    main.tasks[task_id] = main.new_task()
+    main.tasks[task_id]["resume_task_id"] = old_task_id
+    request = main.SummarizeRequest(
+        video_url="https://www.bilibili.com/video/BV1locate",
+        include_screenshots=True,
+        screenshot_mode="locate",
+        llm_config=main.LLMConfig(model_type="glm", api_key="test-key"),
+    )
+
+    await main.process_video_task(task_id, request)
+
+    task = main.tasks[task_id]
+    assert task["status"] == "completed", (task.get("error"), task.get("logs", [])[-4:])
+    # 自动下载是后台任务：让出事件循环直到它跑完
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        if main.read_shot_state(task_id)["source"].get("ready"):
+            break
+    assert downloaded == ["https://www.bilibili.com/video/BV1locate"]
+    state = main.read_shot_state(task_id)
+    assert state["source"]["downloaded"] is True
+    assert state["source"]["ready"] is True
+    assert state["source"]["url"] == "https://www.bilibili.com/video/BV1locate"
+    assert state["quality"] == "readable"
 
 
 @pytest.mark.asyncio
@@ -3424,3 +3526,123 @@ def test_previous_bili_pages_returns_latest_explicit_selection(
         encoding="utf-8",
     )
     assert main.previous_bili_pages("https://www.bilibili.com/video/BV1ab") is None
+
+
+# --------------------------------------------------------------------------
+# 在线转写（OpenAI 兼容 / DashScope / 腾讯云）
+# --------------------------------------------------------------------------
+
+
+def test_asr_providers_are_exposed_for_the_frontend() -> None:
+    """前端按这里渲染默认值，自己不自带一份——两份默认档就是下一次串味的种子。"""
+    client = TestClient(main.app)
+    providers = client.get("/api/asr-providers").json()["providers"]
+    assert [item["id"] for item in providers] == ["openai", "dashscope", "tencent"]
+    by_id = {item["id"]: item for item in providers}
+    assert by_id["openai"]["editable_base_url"] is True
+    assert by_id["dashscope"]["editable_base_url"] is False
+    assert by_id["tencent"]["key_hint"].startswith("填 SecretId")
+    assert all(item["base_url"].startswith("https://") for item in providers)
+
+
+def test_unknown_online_asr_provider_is_rejected() -> None:
+    client = TestClient(main.app)
+    response = client.post(
+        "/api/summarize",
+        json={
+            "video_url": "https://www.bilibili.com/video/BV1xx411c7mD",
+            "asr_config": {"provider": "not-a-service"},
+            "llm_config": {},
+        },
+    )
+    assert response.status_code == 422
+    assert "在线转写" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_run_transcription_routes_online_config_to_the_cloud(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """选了在线服务就不能再走进本机模型那条路（更不能进工人子进程）。"""
+    seen: dict[str, object] = {}
+
+    async def fake_online(media_path, asr_config, cancel_event, progress_callback=None):
+        seen["provider"] = asr_config.provider
+        return {"segments": [], "language": "zh", "device": "云端"}
+
+    async def fail_local(*args, **kwargs):
+        raise AssertionError("在线转写不该走本机引擎")
+
+    monkeypatch.setattr(main, "run_online_transcription", fake_online)
+    monkeypatch.setattr(main, "run_transcription_local", fail_local)
+
+    await main.run_transcription(
+        tmp_path / "audio.m4a",
+        "base",
+        False,
+        None,
+        None,
+        asr_config=main.AsrConfig(provider="openai"),
+    )
+    assert seen["provider"] == "openai"
+
+
+@pytest.mark.asyncio
+async def test_online_transcription_prefers_the_key_from_the_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    async def fake_transcribe(media_path, **kwargs):
+        seen.update(kwargs)
+        return {"segments": []}
+
+    monkeypatch.setattr(main.online_asr, "transcribe", fake_transcribe)
+    await main.run_online_transcription(
+        tmp_path / "audio.m4a",
+        main.AsrConfig(provider="openai", base_url="https://api.example.com/v1", api_key="sk-inline"),
+        None,
+    )
+    assert seen["api_key"] == "sk-inline"
+    assert seen["base_url"] == "https://api.example.com/v1"
+
+
+@pytest.mark.asyncio
+async def test_online_transcription_falls_back_to_the_stored_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    async def fake_transcribe(media_path, **kwargs):
+        seen.update(kwargs)
+        return {"segments": []}
+
+    monkeypatch.setattr(main.online_asr, "transcribe", fake_transcribe)
+    monkeypatch.setattr(
+        main.config_store,
+        "resolve_stored_key",
+        lambda **kwargs: {"api_key": "sk-stored", "reason": ""},
+    )
+    await main.run_online_transcription(
+        tmp_path / "audio.m4a",
+        main.AsrConfig(provider="dashscope"),
+        None,
+    )
+    assert seen["api_key"] == "sk-stored"
+    assert seen["base_url"] == "https://dashscope.aliyuncs.com"
+
+
+@pytest.mark.asyncio
+async def test_online_transcription_says_so_when_no_key_is_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        main.config_store,
+        "resolve_stored_key",
+        lambda **kwargs: {"api_key": "", "reason": "no_saved_key"},
+    )
+    with pytest.raises(RuntimeError) as error:
+        await main.run_online_transcription(
+            tmp_path / "audio.m4a", main.AsrConfig(provider="openai"), None
+        )
+    assert "API Key" in str(error.value)

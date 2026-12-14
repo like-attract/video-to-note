@@ -10,7 +10,7 @@
     <title>VideoToNo - 本地视频笔记</title>
     <link rel="icon" href="/favicon.ico">
     <script src="theme-bootstrap.js"></script>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=20261214-1">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
     <script src="vendor/marked-18.0.9.umd.js"></script>
     <script src="vendor/dompurify-3.4.13.min.js"></script>
@@ -22,10 +22,13 @@
     <aside class="sidebar" aria-label="处理配置">
         <div class="brand">
             <img class="brand-mark" src="/icon.png" alt="" aria-hidden="true" width="40" height="40">
-            <div>
-                <h1>VideoToNo <span id="appVersion" class="app-version">v1.4.8</span></h1>
+            <div class="brand-text">
+                <h1>VideoToNo <span id="appVersion" class="app-version">v1.5.0</span></h1>
                 <p>个人本地视频笔记工具</p>
             </div>
+            <button id="sidebarToggleBtn" class="sidebar-toggle" type="button" aria-expanded="true" title="收起配置栏">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+            </button>
         </div>
 
         <button id="mcpStatusChip" class="mcp-chip" type="button" hidden title="查看接入地址">
@@ -100,41 +103,83 @@
 
         <section class="config-section" id="recognitionSection" aria-labelledby="recognitionTitle">
             <h2 id="recognitionTitle">识别设置</h2>
-            <div class="pipeline-note">
-                <span class="pipeline-index">1</span>
-                <div><strong>优先读取字幕</strong><small>平台字幕可用时直接用于总结</small></div>
-                <span class="pipeline-arrow" aria-hidden="true">→</span>
-                <span class="pipeline-index fallback">2</span>
-                <div><strong>音频转写兜底</strong><small>无字幕时使用本地语音识别</small></div>
-            </div>
+            <label class="check-field" id="sourcePreferenceField">
+                <input type="checkbox" id="skipSubtitles">
+                <span>跳过平台字幕，直接转写音频</span>
+            </label>
             <label class="field">
-                <span>Whisper 模型</span>
-                <select id="whisperModel">
-                    <option value="tiny">tiny（最快）</option>
-                    <option value="base" selected>base（默认，下载较小）</option>
-                    <option value="small">small（中文更准确）</option>
-                    <option value="medium">medium（不推荐 · 中文不如下面两档）</option>
-                    <option value="large-v3">large-v3（不推荐 · 只有多语言视频才需要）</option>
-                    <option value="turbo">turbo（不推荐 · 中文有退化，只适合多语言提速）</option>
-                    <option value="belle-turbo-zh">belle-turbo-zh（中文推荐 · 精度最好）</option>
-                    <option value="paraformer-zh">paraformer-zh（中文推荐 · 最快最准，只支持中文）</option>
+                <span>转写方式</span>
+                <select id="asrProvider">
+                    <option value="" selected>本机模型（默认）</option>
                 </select>
             </label>
-            <div class="manual-model-row">
-                <button id="manualModelBtn" class="button ghost compact-button" type="button">手动导入模型</button>
-                <small>大模型下载慢或反复失败？点击【手动导入模型】按下载页保存文件并放入指定位置</small>
+            <div id="localAsrFields">
+                <label class="field">
+                    <span>Whisper 模型</span>
+                    <select id="whisperModel">
+                        <option value="tiny">tiny（最快）</option>
+                        <option value="base" selected>base（默认，下载较小）</option>
+                        <option value="small">small（中文更准确）</option>
+                        <option value="medium">medium（不推荐 · 中文不如下面两档）</option>
+                        <option value="large-v3">large-v3（不推荐 · 只有多语言视频才需要）</option>
+                        <option value="turbo">turbo（不推荐 · 中文有退化，只适合多语言提速）</option>
+                        <option value="belle-turbo-zh">belle-turbo-zh（中文推荐 · 精度最好）</option>
+                        <option value="paraformer-zh">paraformer-zh（中文推荐 · 最快最准，只支持中文）</option>
+                    </select>
+                </label>
+                <div class="manual-model-row">
+                    <button id="manualModelBtn" class="button ghost compact-button" type="button">手动导入模型</button>
+                    <small>大模型下载慢或反复失败？点击【手动导入模型】按下载页保存文件并放入指定位置</small>
+                </div>
+                <label class="check-field">
+                    <input type="checkbox" id="useGpu">
+                    <span>启用 NVIDIA GPU 加速</span>
+                </label>
             </div>
-            <label class="check-field">
-                <input type="checkbox" id="useGpu">
-                <span>启用 NVIDIA GPU 加速</span>
+            <div id="onlineAsrFields" hidden>
+                <label class="field">
+                    <span>接口地址</span>
+                    <input type="url" id="asrBaseUrl" placeholder="https://api.openai.com/v1">
+                </label>
+                <label class="field">
+                    <span>模型</span>
+                    <input type="text" id="asrModel" placeholder="whisper-1">
+                </label>
+                <label class="field">
+                    <span>API Key</span>
+                    <input type="password" id="asrApiKey" autocomplete="off" placeholder="粘贴后即可使用；留空则复用本机已保存的 Key">
+                    <span id="asrKeyState" class="key-chip" role="status" aria-live="polite"></span>
+                    <small id="asrKeyHint"></small>
+                </label>
+                <div class="llm-test-row">
+                    <button id="saveAsrKeyBtn" class="button ghost compact-button" type="button" disabled>保存到本机</button>
+                    <button id="clearAsrKeyBtn" class="button ghost compact-button" type="button" hidden>清除已存 Key</button>
+                </div>
+                <p class="section-note">音频会上传到该服务，本机不再需要下载模型；超过对方体积上限的长音频会自动切段后逐段提交。</p>
+            </div>
+            <label class="field" id="screenshotModeField">
+                <span>截图</span>
+                <select id="screenshotMode">
+                    <option value="off" selected>不启用截图</option>
+                    <option value="locate">定位截图（点正文哪一行，截哪一行）</option>
+                    <option value="interval">定时截图（每 N 秒一张，附在文末）</option>
+                </select>
             </label>
-            <label class="check-field" id="includeScreenshotsField">
-                <input type="checkbox" id="includeScreenshots">
-                <span>附带定时截图（会额外下载低清视频）</span>
-            </label>
-            <label class="field" id="screenshotIntervalField">
+            <label class="field" id="screenshotIntervalField" hidden>
                 <span>截图间隔（秒）</span>
                 <input type="number" id="screenshotInterval" value="30" min="5" max="300" step="5">
+            </label>
+            <label class="check-field" id="attachGalleryField" hidden>
+                <input type="checkbox" id="attachGallery" checked>
+                <span>把定时截图附在笔记末尾（不勾选则只存进任务目录 frames/）</span>
+            </label>
+            <label class="field" id="screenshotQualityField" hidden>
+                <span>截图清晰度</span>
+                <select id="screenshotQuality">
+                    <option value="preview">preview（360p，最省流量）</option>
+                    <option value="readable" selected>readable（720p，推荐）</option>
+                    <option value="sharp">sharp（1080p，文字最清楚）</option>
+                </select>
             </label>
         </section>
 
@@ -185,6 +230,10 @@
             <p>模型选择、识别参数和主题改动即自动记住（仅本机浏览器）；API Key 不写入浏览器，只保留在当前页面内存中。</p>
         </div>
     </aside>
+
+    <button id="sidebarExpandBtn" class="floating-handle" type="button" aria-expanded="false" title="展开配置栏">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6 3v10"/></svg>
+    </button>
 
     <main class="workspace">
         <header class="workspace-header">
@@ -316,7 +365,16 @@
                     <span class="section-kicker">历史</span>
                     <h3 id="recentTasksTitle">最近任务</h3>
                 </div>
-                <button id="refreshRecentTasksBtn" class="button ghost compact-button" type="button">刷新</button>
+                <div class="recent-heading-actions">
+                    <button id="refreshRecentTasksBtn" class="button ghost compact-button" type="button">刷新</button>
+                    <button id="cleanupRecentTasksBtn" class="button ghost compact-button" type="button">清理</button>
+                </div>
+            </div>
+            <div id="recentCleanupBar" class="recent-cleanup-bar" hidden>
+                <label class="recent-cleanup-all"><input id="recentSelectAll" type="checkbox"> 全选</label>
+                <span id="recentSelectedCount" class="recent-cleanup-count">已选 0 项</span>
+                <button id="recentCleanupDelete" class="button compact-button" type="button" disabled>删除选中</button>
+                <button id="recentCleanupExit" class="button ghost compact-button" type="button">退出清理</button>
             </div>
             <div id="recentTaskList" class="recent-task-list"></div>
         </section>
@@ -402,6 +460,34 @@
                 <code id="outputPath"></code>
                 <span id="taskDirNotice" hidden> · 任务目录 <code id="taskDirPath"></code></span>
             </div>
+            <section id="shotPanel" class="shot-panel" hidden aria-label="截图素材源">
+                <div class="shot-panel-row">
+                    <span class="shot-panel-title">截图素材源</span>
+                    <span id="shotStateBadge" class="shot-badge">未设置</span>
+                    <span id="shotSourceDetail" class="shot-detail"></span>
+                </div>
+                <div id="shotSourceWarning" class="shot-warning" hidden></div>
+                <div class="shot-panel-row shot-panel-controls">
+                    <label class="shot-quality-label" for="shotQualitySelect">
+                        <span>清晰度</span>
+                        <select id="shotQualitySelect" disabled>
+                            <option value="preview">低清预览（480P 及以下）</option>
+                            <option value="readable">清晰可读（720P）</option>
+                            <option value="sharp">高清截图（1080P 及以上）</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="shot-panel-row shot-panel-actions">
+                    <button id="shotDownloadBtn" class="button ghost small" type="button">重新下载</button>
+                    <button id="shotPauseBtn" class="button ghost small" type="button" hidden>暂停下载</button>
+                    <button id="shotUploadBtn" class="button ghost small" type="button">本地上传</button>
+                    <input id="shotUploadInput" type="file" accept="video/*" hidden>
+                    <input id="blockImageInput" type="file" accept="image/*" hidden>
+                    <button id="shotCleanupBtn" class="button ghost small" type="button">清理旧预览</button>
+                    <button id="shotRevealBtn" class="button ghost small" type="button" title="在资源管理器中定位素材视频">打开文件夹</button>
+                </div>
+                <p class="shot-hint">换源或切换清晰度后会重建截图预览；已插入笔记的旧图不受影响。若换了另一条视频，系统会提示你确认。</p>
+            </section>
             <article id="markdownContent" class="markdown-body"></article>
         </section>
     </main>
@@ -415,6 +501,17 @@
             <button id="updateAcceptBtn" class="button" type="button">确定更新</button>
             <button id="updateIgnoreBtn" class="button ghost" type="button">忽略本次更新</button>
             <button id="updateCancelBtn" class="button ghost" type="button">取消</button>
+        </div>
+    </div>
+</div>
+
+<div id="shotMismatchModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shotMismatchTitle">
+        <h3 id="shotMismatchTitle">这条视频不是同一条？</h3>
+        <p id="shotMismatchBody" class="update-body"></p>
+        <div class="modal-actions">
+            <button id="shotMismatchContinueBtn" class="button" type="button">仍要继续</button>
+            <button id="shotMismatchCancelBtn" class="button ghost" type="button">取消</button>
         </div>
     </div>
 </div>
@@ -458,6 +555,9 @@
 </div>
 
 <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-<script src="script.js?v=20261103-3"></script>
+<script src="script.js?v=20261213-3"></script>
 </body>
 </html>
+
+
+

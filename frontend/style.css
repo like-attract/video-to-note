@@ -141,6 +141,51 @@ button, select { cursor: pointer; }
 .brand h1 { font-size: 17px; letter-spacing: 0; }
 .app-version { color: var(--text-muted); font-size: 11px; font-weight: 600; }
 .brand p { margin-top: 3px; color: var(--text-muted); font-size: 12px; }
+.brand-text { min-width: 0; flex: 1; }
+
+.sidebar-toggle {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    background: transparent;
+    color: var(--text-muted);
+}
+.sidebar-toggle:hover { border-color: var(--border); background: var(--surface-raised); color: var(--text); }
+.sidebar-toggle svg { transition: transform 0.15s ease; }
+
+/* 配置用完之后就不再占右侧笔记的宽度：侧栏整个收走，只在左上角留一个把手 */
+.floating-handle {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    z-index: 20;
+    width: 34px;
+    height: 34px;
+    display: none;
+    place-items: center;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--text-muted);
+    opacity: 0.55;
+    transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.floating-handle:hover { opacity: 1; background: var(--surface-raised); color: var(--text); }
+
+.app-shell.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+.app-shell.sidebar-collapsed .sidebar { display: none; }
+.app-shell.sidebar-collapsed .floating-handle { display: grid; }
+/* 窄屏堆叠时侧栏本来就在上面，收起后要给把手让出位置，别压住标题 */
+@media (max-width: 900px) {
+    .app-shell.sidebar-collapsed .workspace { padding-left: 58px; }
+}
+@media (max-width: 680px) {
+    .app-shell.sidebar-collapsed .workspace { padding-left: 58px; }
+}
 
 /* 品牌区下方常驻的「服务在跑 + 可以接 agent」芯片：只做可发现性，点开才展开细节 */
 .mcp-chip {
@@ -521,6 +566,7 @@ input[type="checkbox"] {
 .output-mode-hint { margin: 11px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 
 .recent-heading { margin-bottom: 12px; }
+.recent-heading-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .compact-button { min-height: 32px; padding: 5px 10px; font-size: 12px; }
 .recent-task-list {
     max-height: min(360px, 45vh);
@@ -529,9 +575,11 @@ input[type="checkbox"] {
     scrollbar-gutter: stable;
     border-top: 1px solid var(--border);
 }
-.recent-task-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-bottom: 1px solid var(--border); }
+/* 用 flex 而不是两列 grid：清理模式会多出一个复选框，三列塞进两列网格时整行会错位 */
+.recent-task-row { display: flex; align-items: stretch; border-bottom: 1px solid var(--border); }
 .recent-task-item {
-    width: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
     min-height: 54px;
     padding: 10px 2px;
     display: grid;
@@ -848,3 +896,182 @@ input[type="checkbox"] {
     line-height: 1.6;
     white-space: pre-wrap;
 }
+
+/* 截图素材源面板（P2）：状态 + 清晰度 + 更换源 */
+.shot-panel {
+    margin: 12px 0 16px;
+    padding: 12px 14px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.03);
+}
+.shot-panel-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.shot-panel-row + .shot-panel-row {
+    margin-top: 10px;
+}
+.shot-panel-title {
+    font-weight: 600;
+    font-size: 0.92rem;
+}
+.shot-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    background: rgba(100, 116, 139, 0.15);
+    color: #475569;
+}
+.shot-badge[data-state="ready"] {
+    background: rgba(22, 163, 74, 0.14);
+    color: #15803d;
+}
+.shot-badge[data-state="busy"] {
+    background: rgba(37, 99, 235, 0.14);
+    color: #1d4ed8;
+}
+.shot-badge[data-state="error"] {
+    background: rgba(220, 38, 38, 0.12);
+    color: #b91c1c;
+}
+.shot-detail {
+    font-size: 0.82rem;
+    color: #64748b;
+    word-break: break-all;
+}
+.shot-warning {
+    margin: -2px 0 6px;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    color: #b45309;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+.shot-panel-controls {
+    margin-top: 12px;
+}
+.shot-quality-label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.84rem;
+    color: #475569;
+    white-space: nowrap;
+}
+.shot-quality-label select {
+    flex: 0 1 280px;
+    font-size: 0.84rem;
+    padding: 5px 8px;
+}
+.shot-quality-label select:disabled {
+    opacity: 0.6;
+}
+/* 操作按钮单独一行、等宽铺开：和清晰度挤在一行时，下拉被压到「清晰度」换行 */
+.shot-panel-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+}
+.shot-panel-actions .button {
+    justify-content: center;
+    min-height: 34px;
+}
+.shot-hint {
+    margin: 10px 0 0;
+    font-size: 0.8rem;
+    color: #64748b;
+    line-height: 1.6;
+}
+
+/* ---------------- P3 点行截图 ---------------- */
+.note-block,
+.note-block-item {
+    position: relative;
+}
+.note-block-controls {
+    position: absolute;
+    right: 0;
+    top: 0;
+    display: none;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.96);
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+    z-index: 6;
+    white-space: nowrap;
+}
+.note-block:hover > .note-block-controls,
+.note-block-item:hover > .note-block-controls {
+    display: inline-flex;
+}
+.note-shot-btn {
+    border: none;
+    background: #f1f5f9;
+    color: #334155;
+    font-size: 12px;
+    line-height: 1;
+    padding: 4px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+}
+.note-shot-btn:hover {
+    background: #e2e8f0;
+}
+.note-shot-time {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    color: #475569;
+    min-width: 52px;
+    text-align: center;
+}
+.note-shot-hint {
+    font-size: 12px;
+    color: #94a3b8;
+}
+.note-block-list > ul,
+.note-block-list > ol {
+    margin-top: 0;
+}
+
+/* ---------------- 最近任务清理 ---------------- */
+.recent-cleanup-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-muted);
+}
+.recent-cleanup-bar[hidden] { display: none; }
+.recent-cleanup-all { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.recent-cleanup-count { margin-left: auto; }
+.recent-task-row.selected { background: var(--red-soft, rgba(220, 38, 38, 0.06)); }
+.recent-task-checkbox {
+    flex: 0 0 auto;
+    width: 18px;
+    height: 18px;
+    margin: 0 10px 0 2px;
+    align-self: center;
+    cursor: pointer;
+    accent-color: var(--red, #dc2626);
+}
+.note-shot-filename {
+    max-width: 260px;
+    overflow: hidden;
+    font-size: 11px;
+    color: #94a3b8;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
