@@ -2,7 +2,7 @@
   <img src="sources/icon.png" width="96" alt="VideoToNo icon">
 </p>
 
-<h1 align="center">VideoToNo v1.4.8</h1>
+<h1 align="center">VideoToNo v1.5.0</h1>
 
 <p align="center"><em>Turn videos into Markdown notes you can revisit</em></p>
 
@@ -18,15 +18,18 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 > 🤖 **Agent Skill available**: copy the `skills/video-to-note/` directory from this repo into your agent's skills directory (WorkBuddy uses `~/.workbuddy-ai/skills/`; Claude Code and pi follow their own conventions) and agents like WorkBuddy, Claude Code or pi can generate video notes from a single sentence. **The Skill is only a remote control — VideoToNo itself must exist on the machine first** (the portable exe is enough; no need to launch it). WorkBuddy can also attach to the local MCP server directly — see the **MCP / AI clients** and **Agent Skill** sections below. See `skills/video-to-note/SKILL.md` for details.
 
-## 🆕 What's New (v1.4.7 → v1.4.8)
+## 🆕 What's New (v1.4.8 → v1.5.0)
 
-- **More reliable transcription, now with progress**: `paraformer-zh` shows the processed position and percentage as soon as the first segment is ready, refreshed every 30 seconds. The Belle long-audio gibberish issue is also fixed; repetitive garbage is caught before note generation with an automatic fallback to paraformer. Bilibili AI-caption tasks are unaffected.
-- **Long videos on `base` get a better-model suggestion**: for videos over 20 minutes the app suggests `paraformer-zh` or `belle-turbo-zh`; "Switch" stops the base run, restarts immediately if the model is cached, or opens the import/download dialog and continues automatically once ready.
-- **More complete notes, less likely to be cut off**: detailed-note tail patching now continues from where the body actually stopped; longer notes also get a higher output budget to reduce mid-generation cuts.
-- Other small fixes and polish.
+- **Screenshots you can aim at the note**: choose "locate" when starting a task, then hover any line of the finished note to grab the frame that line is talking about — nudge the timestamp with `−`/`+`, or paste a Win+Shift+S capture straight in. Pick 360p / 720p / 1080p, and a source panel under the result lets you re-download at another quality, upload a local video, pause and resume, or clean old previews. The old interval mode is still there.
+- **Online speech recognition**: the recognition settings can use a third-party service (OpenAI-compatible, Alibaba Cloud, Tencent Cloud) for transcription, so no local model download is required.
+- **Word export looks like a real document**: A4 pages, tighter line and paragraph spacing, a left rule on quotes, shaded table headers that repeat across pages, and code blocks whose Chinese no longer falls back to another font. The uneven heading font issue is fixed too.
+- **Easier to live with**: the left config sidebar collapses completely so the note gets the full width, and recent tasks can be selected and cleaned up in bulk (running tasks are skipped).
+- A handful of smaller fixes.
 
 <details>
-<summary>Previous releases (v1.4.7 and earlier)</summary>
+<summary>Previous releases (v1.4.8 and earlier)</summary>
+
+- **v1.4.8**: live transcription progress for `paraformer-zh`; repetitive gibberish in long audio is caught and re-run with paraformer; videos over 20 minutes suggest a better model; detailed-note tail patching and a higher output budget.
 
 - **v1.4.7**: Word `.docx` export; choose manual import or auto download (with progress) when submitting a model that is not cached; Bilibili multi-part download retries via play URLs and expired sessions can be re-scanned; fixed long-audio transcription hangs and notes that stopped halfway.
 - **v1.4.6**: subtitles export as `.srt` and `.srt` / `.vtt` files can be imported to write a note; Bilibili credentials are encrypted and stored after one QR scan; the skill starts a headless instance when the app is closed and lets it exit when idle; fixed machines whose registry broke script MIME types and left the whole page unresponsive.
@@ -68,7 +71,7 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 ## 🚀 Portable build (recommended)
 
-No Python or development setup is required. Download `VideoToNo-1.4.8-portable.exe` from the [latest Release](https://github.com/like-attract/video-to-note/releases/latest):
+No Python or development setup is required. Download `VideoToNo-1.5.0-portable.exe` from the [latest Release](https://github.com/like-attract/video-to-note/releases/latest):
 
 1. Download and double-click the exe;
 2. Wait for the local page to open in your browser;

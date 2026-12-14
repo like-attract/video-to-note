@@ -1,7 +1,7 @@
 <p align="center">
   <img src="sources/icon.png" width="96" alt="VideoToNo 图标">
 </p>
-<h1 align="center">VideoToNo v1.4.8</h1>
+<h1 align="center">VideoToNo v1.5.0</h1>
 
 <p align="center"><em>把视频变成可回看的 Markdown 笔记</em></p>
 
@@ -17,15 +17,18 @@ VideoToNo 把「视频 → 结构化笔记」这条链路做成了一个**本地
 
 > 🤖 **Agent Skill 已上线**：把仓库里的 `skills/video-to-note/` 目录复制到 agent 的技能目录（WorkBuddy 是 `C:/Users/用户名/.workbuddy-ai/skills/`，Claude Code / pi 见各自约定），即可一句话生成视频笔记。**Skill 只是遥控器，本机要先有 VideoToNo**（便携版 exe 即可，不用先打开）。WorkBuddy 还能直接接本机 MCP，两条路的装法见下方「MCP / AI 客户端」与「Agent Skill」。详见 `skills/video-to-note/SKILL.md`。
 
-## 🆕 What's New（v1.4.7 → v1.4.8）
+## 🆕 What's New（v1.4.8 → v1.5.0）
 
-- **转写更稳，也有进度了**：`paraformer-zh` 第一段识别完就显示已处理到哪、百分比多少，之后每 30 秒更新；Belle 长音频后半段重复乱码的问题也修了，检测到连续乱码会在生成笔记前拦下并自动改用 paraformer。
-- **长视频用 base，会主动提醒换更合适的模型**：20 分钟以上会建议 `paraformer-zh` 或 `belle-turbo-zh`；点「改用」会先停掉 base 任务，模型已缓存就直接重跑，未缓存就打开导入/下载弹窗，装好自动继续。
-- **笔记更完整，也更不容易被截断**：详细笔记的结尾补写会从正文实际停下的位置继续；长笔记还提高了输出额度，减少生成中途被额度截断。
+- **截图能对着笔记点了**：新建任务时选「定位截图」，笔记出来后在正文里把鼠标移到任意一行，就能截取那一行讲的画面——可以用 `−`/`+` 微调秒数，也可以把 Win+Shift+S 截好的图直接贴进去。清晰度可选 360p / 720p / 1080p，结果区下方有「截图素材源」面板，能换清晰度重下、上传本地视频、暂停后接着下、清理旧预览。原来的「定时截图」还在。
+- **新增在线语音识别**：识别设置里可以改用第三方服务（OpenAI 兼容接口 / 阿里云 / 腾讯云）做转写，不下载本机模型也能用。
+- **导出的 Word 更像正式文档**：改用 A4 页面，正文行距与段间距收紧，引用块加左侧竖线，表格表头带底纹且跨页重复，代码块里的中文不再变成别的字体；小标题字体不均的问题也修了。
+- **界面更顺手**：左侧配置栏可以整个收起，笔记区占满全宽；「最近任务」支持勾选批量清理，运行中的任务会自动跳过。
 - 其他一些细节与小问题修复。
 
 <details>
-<summary>历史版本摘要（v1.4.7 及更早）</summary>
+<summary>历史版本摘要（v1.4.8 及更早）</summary>
+
+- **v1.4.8**：`paraformer-zh` 转写进度实时可见；长音频后半段重复乱码自动拦截并改用 paraformer；20 分钟以上视频建议换更合适的转写模型；详细笔记结尾补写与输出额度提高。
 
 - **v1.4.7**：导出新增 Word 文档；未下载模型提交时可选手动导入或自动下载并查看进度；B 站分 P 下载断流自动回退、旧登录失效可重新扫码；修复长音频转写卡死和长笔记只写到一半。
 - **v1.4.6**：字幕可以导出 `.srt`，也可以直接导入 `.srt` / `.vtt` 生成笔记；B 站扫码成功后凭据自动加密存本机，不用每次重扫；agent 发现服务没开时会自己在后台拉起一个无头实例，闲置且无任务时自动退出；修个别电脑上脚本类型被系统登记写坏导致整页按钮失灵的故障。
@@ -69,7 +72,7 @@ VideoToNo 把「视频 → 结构化笔记」这条链路做成了一个**本地
 
 ## 🚀 便携版下载（推荐）
 
-普通用户无需安装 Python 或配置开发环境，直接下载 [最新 Release](https://github.com/like-attract/video-to-note/releases/latest) 中的 `VideoToNo-1.4.8-portable.exe`：
+普通用户无需安装 Python 或配置开发环境，直接下载 [最新 Release](https://github.com/like-attract/video-to-note/releases/latest) 中的 `VideoToNo-1.5.0-portable.exe`：
 
 1. 下载并双击 exe；
 2. 等待浏览器自动打开本地页面；
