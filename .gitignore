@@ -49,3 +49,8 @@ Thumbs.db
 # ZCode 的索引排除清单（本机工具配置，勿提交）
 /.zcodeignore
 .workbuddy-ai
+# 本项目的便携构建产物与运行期目录
+/build_onedir/
+/dist_onedir/
+runtime/
+tmp_pt/

@@ -2,7 +2,7 @@
   <img src="sources/icon.png" width="96" alt="VideoToNo icon">
 </p>
 
-<h1 align="center">VideoToNo v1.5.0</h1>
+<h1 align="center">VideoToNo v1.5.2</h1>
 
 <p align="center"><em>Turn videos into Markdown notes you can revisit</em></p>
 
@@ -18,16 +18,18 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 > 🤖 **Agent Skill available**: copy the `skills/video-to-note/` directory from this repo into your agent's skills directory (WorkBuddy uses `~/.workbuddy-ai/skills/`; Claude Code and pi follow their own conventions) and agents like WorkBuddy, Claude Code or pi can generate video notes from a single sentence. **The Skill is only a remote control — VideoToNo itself must exist on the machine first** (the portable exe is enough; no need to launch it). WorkBuddy can also attach to the local MCP server directly — see the **MCP / AI clients** and **Agent Skill** sections below. See `skills/video-to-note/SKILL.md` for details.
 
-## 🆕 What's New (v1.4.8 → v1.5.0)
+## 🆕 What's New (v1.5.0 → v1.5.2)
 
-- **Screenshots you can aim at the note**: choose "locate" when starting a task, then hover any line of the finished note to grab the frame that line is talking about — nudge the timestamp with `−`/`+`, or paste a Win+Shift+S capture straight in. Pick 360p / 720p / 1080p, and a source panel under the result lets you re-download at another quality, upload a local video, pause and resume, or clean old previews. The old interval mode is still there.
-- **Online speech recognition**: the recognition settings can use a third-party service (OpenAI-compatible, Alibaba Cloud, Tencent Cloud) for transcription, so no local model download is required.
-- **Word export looks like a real document**: A4 pages, tighter line and paragraph spacing, a left rule on quotes, shaded table headers that repeat across pages, and code blocks whose Chinese no longer falls back to another font. The uneven heading font issue is fixed too.
-- **Easier to live with**: the left config sidebar collapses completely so the note gets the full width, and recent tasks can be selected and cleaned up in bulk (running tasks are skipped).
+- **Every line finds its timestamp**: alignment no longer scores a single caption line at a time — it scores a window of adjacent lines together, so a sentence the platform split into several short captions still lands on the right moment. Lines that still miss no longer share one timestamp for the whole note: they fall back to interpolation inside their section, and the UI dims those values.
+- **New "official document" Word style**: GB/T 9704 layout (3.7 / 3.5 / 2.8 / 2.6 cm margins, 16 pt FangSong body at fixed 28 pt line spacing, 22 pt title), automatic 一、/（一）/1./(1) heading numbers, an optional clickable table of contents, and page numbers starting from the body.
+- **Paraphrased lines still match**: local sentence-embedding alignment (bge-small-zh, with bge-base available to download) backs up lines whose wording was rewritten, and `GET /api/task/{id}/align_report` lists the matched segment, score and match kind for every block.
+- **Screenshots under list items get their own block**: an image under a `·` list item is no longer folded into that item (which attached the screenshot to the wrong line); existing notes are migrated with a backup of the original file, and the hover actions replace or delete it.
 - A handful of smaller fixes.
 
 <details>
-<summary>Previous releases (v1.4.8 and earlier)</summary>
+<summary>Previous releases (v1.5.0 and earlier)</summary>
+
+- **v1.5.0**: three screenshot modes (locate / interval) plus the screenshot-source panel; online speech recognition (OpenAI-compatible, Alibaba Cloud, Tencent Cloud); A4 Word layout with shaded repeating table headers and a rule on quotes; collapsible sidebar and bulk cleanup of recent tasks.
 
 - **v1.4.8**: live transcription progress for `paraformer-zh`; repetitive gibberish in long audio is caught and re-run with paraformer; videos over 20 minutes suggest a better model; detailed-note tail patching and a higher output budget.
 
@@ -71,7 +73,7 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 ## 🚀 Portable build (recommended)
 
-No Python or development setup is required. Download `VideoToNo-1.5.0-portable.exe` from the [latest Release](https://github.com/like-attract/video-to-note/releases/latest):
+No Python or development setup is required. Download `VideoToNo-1.5.2-portable.exe` from the [latest Release](https://github.com/like-attract/video-to-note/releases/latest):
 
 1. Download and double-click the exe;
 2. Wait for the local page to open in your browser;

@@ -126,3 +126,95 @@ def test_docx_export_ignores_paths_outside_the_task_directory(tmp_path: Path) ->
 
     document = Document(io.BytesIO(data))
     assert not document.inline_shapes
+
+
+# ---- 公文（GB/T 9704）档 -------------------------------------------------
+
+
+def _gongwen_markdown() -> str:
+    return (
+        "# 关于开展视频笔记整理工作的通知\n\n"
+        "## 工具定位与下载 [00:00-00:19]\n\n"
+        "各科室：\n\n"
+        "现将有关事项通知如下，正文含 2026 年这个数字与【重点】字样。\n\n"
+        "- 无序项目一\n"
+        "- 无序项目二\n\n"
+        "1. 有序项目一\n\n"
+        "> 引用一句话\n\n"
+        "## 收尾 [00:19-00:30]\n\n"
+        "特此通知。\n"
+    )
+
+
+def test_gongwen_export_uses_statutory_page_and_body_font(tmp_path: Path) -> None:
+    """公文版心与正文：上 37mm / 下 35mm / 左 28mm / 右 26mm，正文三号仿宋、28 磅固定行距。"""
+    from docx import Document
+    from docx.shared import Pt
+
+    from backend.font_check import FONT_ROLES, resolve_font
+
+    data = markdown_to_docx(_gongwen_markdown(), tmp_path, "通知", style="gongwen")
+    document = Document(io.BytesIO(data))
+    section = document.sections[0]
+    assert round(section.top_margin.cm, 1) == 3.7
+    assert round(section.bottom_margin.cm, 1) == 3.5
+    assert round(section.left_margin.cm, 1) == 2.8
+    assert round(section.right_margin.cm, 1) == 2.6
+
+    normal = document.styles["Normal"]
+    assert normal.font.size == Pt(16)
+    assert normal.paragraph_format.line_spacing.pt == 28
+
+    body_font = resolve_font(FONT_ROLES["gongwen"][0])[0]
+    block = _style_block(_styles_xml(data), "Normal")
+    assert f'w:eastAsia="{body_font}"' in block, "正文中文字体没写进样式"
+    # 「首行缩进 2 字符」必须用 firstLineChars 表达，否则 Word 显示成磅/厘米
+    assert "firstLineChars" in block
+
+
+def test_gongwen_headings_get_statutory_numbers(tmp_path: Path) -> None:
+    """大标题居中不编号；`##` 一级标题编号成「一、」，标题上的时间戳不留在正文里。"""
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    document = Document(
+        io.BytesIO(markdown_to_docx(_gongwen_markdown(), tmp_path, "通知", style="gongwen"))
+    )
+    headings = [p for p in document.paragraphs if p.style.name.startswith("Heading")]
+    assert [p.text for p in headings] == [
+        "关于开展视频笔记整理工作的通知",
+        "一、工具定位与下载",
+        "二、收尾",
+    ]
+    assert headings[0].style.paragraph_format.alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert "00:00" not in "\n".join(p.text for p in document.paragraphs)
+
+
+def test_gongwen_lists_drop_bullets_but_keep_ordered_numbers(tmp_path: Path) -> None:
+    """公文不用项目符号：无序项按正文段落排，有序项保留「1.」起头。"""
+    from docx import Document
+
+    document = Document(
+        io.BytesIO(markdown_to_docx(_gongwen_markdown(), tmp_path, "通知", style="gongwen"))
+    )
+    texts = [p.text.strip() for p in document.paragraphs]
+    assert "无序项目一" in texts and "无序项目二" in texts
+    assert not any(text.startswith(("- ", "* ", "•")) for text in texts)
+    assert "1. 有序项目一" in texts
+
+
+def test_gongwen_toc_takes_its_own_section_and_body_gets_page_numbers(tmp_path: Path) -> None:
+    """目录单独一页（正文页码从 1 重新开始），页脚是「— 1 —」形式。"""
+    from docx import Document
+
+    document = Document(
+        io.BytesIO(
+            markdown_to_docx(_gongwen_markdown(), tmp_path, "通知", style="gongwen", toc=True)
+        )
+    )
+    assert len(document.sections) == 2, "目录应单独成节，正文另起一页"
+    body_footer_xml = document.sections[-1].footer._element.xml
+    assert "— " in body_footer_xml and " PAGE " in body_footer_xml and "—" in body_footer_xml
+    toc_section_footer = document.sections[0].footer
+    assert toc_section_footer.paragraphs[0].text == "", "目录页不排页码"
+

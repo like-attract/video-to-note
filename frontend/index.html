@@ -10,7 +10,7 @@
     <title>VideoToNo - 本地视频笔记</title>
     <link rel="icon" href="/favicon.ico">
     <script src="theme-bootstrap.js"></script>
-    <link rel="stylesheet" href="style.css?v=20261214-1">
+    <link rel="stylesheet" href="style.css?v=20261214-5">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
     <script src="vendor/marked-18.0.9.umd.js"></script>
     <script src="vendor/dompurify-3.4.13.min.js"></script>
@@ -23,7 +23,7 @@
         <div class="brand">
             <img class="brand-mark" src="/icon.png" alt="" aria-hidden="true" width="40" height="40">
             <div class="brand-text">
-                <h1>VideoToNo <span id="appVersion" class="app-version">v1.5.0</span></h1>
+                <h1>VideoToNo <span id="appVersion" class="app-version">v1.5.2</span></h1>
                 <p>个人本地视频笔记工具</p>
             </div>
             <button id="sidebarToggleBtn" class="sidebar-toggle" type="button" aria-expanded="true" title="收起配置栏">
@@ -135,6 +135,18 @@
                     <input type="checkbox" id="useGpu">
                     <span>启用 NVIDIA GPU 加速</span>
                 </label>
+                <label class="field">
+                    <span>句向量模型（截图对齐）</span>
+                    <select id="embeddingModel">
+                        <option value="light" selected>轻量 · bge-small（内置）</option>
+                        <option value="quality">高级 · bge-base</option>
+                    </select>
+                </label>
+                <div class="manual-model-row" id="embeddingDownloadRow" hidden>
+                    <button id="embeddingDownloadBtn" class="button ghost compact-button" type="button">下载高级模型</button>
+                    <small id="embeddingDownloadHint">下载完成后自动生效；没装时回退轻量档，不影响出笔记</small>
+                </div>
+                <small class="field-hint">句向量只在本机跑（不调模型、不花 token），用来把笔记行对到原话；GPU 加速只作用于 Whisper。</small>
             </div>
             <div id="onlineAsrFields" hidden>
                 <label class="field">
@@ -438,6 +450,7 @@
                     <select id="formatSelect">
                         <option value="markdown">Markdown 文件</option>
                         <option value="docx">Word 文档 (.docx)</option>
+                        <option value="docx-gongwen">Word 文档（公文样式）</option>
                         <option value="srt">字幕 (.srt)</option>
                         <option value="html">HTML</option>
                         <option value="json">JSON</option>
@@ -555,7 +568,7 @@
 </div>
 
 <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-<script src="script.js?v=20261213-3"></script>
+<script src="script.js?v=20261214-5"></script>
 </body>
 </html>
 
