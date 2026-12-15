@@ -359,6 +359,7 @@ button, select { cursor: pointer; }
 
 .manual-model-row small { color: var(--text-muted); font-size: 11px; line-height: 1.45; }
 .manual-model-row .compact-button { flex-shrink: 0; }
+.field-hint { display: block; margin-top: 6px; color: var(--text-muted); font-size: 11px; line-height: 1.45; }
 
 input, select {
     width: 100%;

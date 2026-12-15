@@ -783,6 +783,7 @@ function removeLegacySecrets() {
 
 const GLOBAL_PREF_KEYS = [
     'whisper_model',
+    'embedding_model',
     'screenshot_mode',
     'screenshot_quality',
     'screenshot_interval',
@@ -808,6 +809,7 @@ function defaultPrefs() {
         confirmations: { whisper_download: {} },
         global: {
             whisper_model: 'base',
+            embedding_model: 'light',
             screenshot_mode: 'off',
             screenshot_quality: 'readable',
             screenshot_interval: '30',
@@ -1138,6 +1140,9 @@ function applyPreferencesToForm() {
     byId('skipSubtitles').checked = prefs.global.source_preference === 'asr';
     byId('attachGallery').checked = prefs.global.attach_gallery !== false;
     byId('useGpu').checked = prefs.global.use_gpu === true;
+    byId('embeddingModel').value = prefs.global.embedding_model || 'light';
+    snapshotEmbeddingLabels();
+    refreshEmbeddingModelHints();
     byId('summaryStyle').value = prefs.global.summary_style;
     // 存过「最大」的旧偏好落到「质量」而不是被判成非法值退回 auto：
     // 这个 select 的值就是提交给后端的 reasoning_effort，静默变 auto 会改变实际档位
@@ -1381,6 +1386,7 @@ function persistGlobals() {
     values.attach_gallery = byId('attachGallery').checked;
     values.include_screenshots = values.screenshot_mode !== 'off';
     values.use_gpu = byId('useGpu').checked;
+    values.embedding_model = byId('embeddingModel').value || 'light';
     values.summary_style = byId('summaryStyle').value;
     values.reasoning_effort = byId('reasoningEffort').value;
     values.source_preference = byId('skipSubtitles').checked ? 'asr' : 'auto';
@@ -1409,8 +1415,14 @@ function handleModelChange() {
 // 于是重开页面必然弹回默认档案。
 function bindPreferenceAutoSave() {
     ['whisperModel', 'summaryStyle', 'reasoningEffort', 'screenshotMode', 'screenshotQuality',
-        'useGpu', 'skipSubtitles']
+        'useGpu', 'skipSubtitles', 'embeddingModel']
         .forEach((id) => bindListener(id, 'change', persistGlobals));
+    bindListener('embeddingModel', 'change', () => {
+        refreshEmbeddingModelHints();
+        // 换模型只影响对齐结果：重拉一遍块清单，不用重新生成笔记
+        if (currentTaskId) enhanceNoteBlocks();
+    });
+    bindListener('embeddingDownloadBtn', 'click', downloadAdvancedEmbedding);
     document.querySelectorAll('input[name="processingMode"]').forEach((input) => {
         input.addEventListener('change', persistGlobals);
     });
@@ -2390,6 +2402,12 @@ function snapshotWhisperLabels() {
     });
 }
 
+function snapshotEmbeddingLabels() {
+    Array.from(byId('embeddingModel').options).forEach((option) => {
+        option.dataset.baseLabel = option.textContent;
+    });
+}
+
 async function refreshWhisperModelHints() {
     try {
         const response = await fetch(`${API_BASE}/whisper-models`, { cache: 'no-store' });
@@ -2407,7 +2425,7 @@ async function refreshWhisperModelHints() {
             } else if (model.status === 'incomplete') {
                 option.textContent = `${baseLabel}（缓存不完整，将自动补全）`;
             } else {
-                option.textContent = `${baseLabel}（未缓存，首次使用需下载 ${size}）`;
+                option.textContent = `${baseLabel}（未缓存，首次使用需下载${size}）`;
             }
         });
     } catch {
@@ -2418,6 +2436,108 @@ async function refreshWhisperModelHints() {
 function formatBytes(bytes) {
     if (!bytes) return '0 MB';
     return `${(bytes / 1024 / 1024).toFixed(bytes > 10 * 1024 * 1024 ? 0 : 1)} MB`;
+}
+
+// ---- 句向量模型（截图对齐用）----
+// 轻量档随安装包内置；高级档按需下载，下载完自动切换生效，没装就继续用轻量档。
+let embeddingPollTimer = null;
+
+function embeddingModelId() {
+    const select = byId('embeddingModel');
+    return (select && select.value) || 'light';
+}
+
+async function refreshEmbeddingModelHints() {
+    const select = byId('embeddingModel');
+    const row = byId('embeddingDownloadRow');
+    const hint = byId('embeddingDownloadHint');
+    if (!select || !row) return;
+    const chosen = embeddingModelId();
+    try {
+        const response = await fetch(
+            `${API_BASE}/embedding-models?active=${encodeURIComponent(chosen)}`,
+            { cache: 'no-store' }
+        );
+        const data = await readResponse(response, '读取句向量模型状态失败');
+        Array.from(select.options).forEach((option) => {
+            const model = (data.models || []).find((item) => item.id === option.value);
+            const baseLabel = option.dataset.baseLabel || option.textContent;
+            option.dataset.baseLabel = baseLabel;
+            const installed = !model || model.installed !== false;
+            option.dataset.installed = String(installed);
+            const size = model && model.approx_mb ? `~${model.approx_mb}MB` : '';
+            option.textContent = installed
+                ? `${baseLabel}（已缓存）`
+                : `${baseLabel}（未缓存，首次使用需下载${size}）`;
+        });
+        const quality = (data.models || []).find((model) => model.id === 'quality');
+        const needsDownload = chosen === 'quality' && quality && !quality.installed;
+        row.hidden = !needsDownload;
+        if (needsDownload && hint) {
+            hint.textContent = `高级模型约 ${quality.approx_mb}MB，下载完成后自动生效；没装时回退轻量档，不影响出笔记`;
+        }
+        if (chosen === 'quality' && quality && quality.installed) {
+            row.hidden = true;
+        }
+    } catch {
+        // 后端不可达时只按选择显示下载行，不阻塞设置面板
+        row.hidden = chosen !== 'quality';
+    }
+}
+
+async function downloadAdvancedEmbedding() {
+    const button = byId('embeddingDownloadBtn');
+    const hint = byId('embeddingDownloadHint');
+    if (button) button.disabled = true;
+    if (hint) hint.textContent = '正在连接下载源…';
+    try {
+        const response = await fetch(`${API_BASE}/embedding-models/download`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'quality' })
+        });
+        const data = await readResponse(response, '启动下载失败');
+        if (data.state === 'completed') {
+            if (hint) hint.textContent = '高级模型已在本机';
+            await refreshEmbeddingModelHints();
+            return;
+        }
+        pollEmbeddingDownload(data.job_id, hint);
+    } catch (error) {
+        if (hint) hint.textContent = `下载失败：${error.message}`;
+        if (button) button.disabled = false;
+    }
+}
+
+function pollEmbeddingDownload(jobId, hint) {
+    if (embeddingPollTimer) window.clearInterval(embeddingPollTimer);
+    if (!jobId) return;
+    embeddingPollTimer = window.setInterval(async () => {
+        try {
+            const response = await fetch(
+                `${API_BASE}/embedding-models/download/${encodeURIComponent(jobId)}`,
+                { cache: 'no-store' }
+            );
+            const job = await readResponse(response, '读取下载进度失败');
+            if (hint) {
+                hint.textContent = job.total
+                    ? `正在下载 ${formatBytes(job.downloaded)} / ${formatBytes(job.total)}`
+                    : (job.message || '下载中…');
+            }
+            if (job.state === 'completed' || job.state === 'failed') {
+                window.clearInterval(embeddingPollTimer);
+                embeddingPollTimer = null;
+                const button = byId('embeddingDownloadBtn');
+                if (button) button.disabled = false;
+                if (hint && job.state === 'completed') hint.textContent = '下载完成，已切换到高级模型';
+                if (hint && job.state === 'failed') hint.textContent = job.message || '下载失败';
+                await refreshEmbeddingModelHints();
+                if (currentTaskId) enhanceNoteBlocks();
+            }
+        } catch {
+            // 轮询失败不打断下载，等下一轮
+        }
+    }, 1500);
 }
 
 // ---- Whisper 模型手动导入（大模型下载慢/反复失败时的替代方案）----
@@ -3863,7 +3983,7 @@ function notesLocateGatewayOpen() {
 
 async function fetchNotesBlocks(taskId) {
     const response = await fetch(
-        `${API_BASE}/task/${encodeURIComponent(taskId)}/blocks`,
+        `${API_BASE}/task/${encodeURIComponent(taskId)}/blocks?embedding=${encodeURIComponent(embeddingModelId())}`,
         { cache: 'no-store' }
     );
     return readResponse(response, '读取笔记块失败');
@@ -3916,8 +4036,14 @@ function buildBlockControls(block, fallbackStart) {
         return row;
     }
     const aligned = typeof block.segment_start === 'number';
-    // 没有自己对齐时间的行沿用上一处对齐时间：保证每一行都能截图
-    const base = aligned ? Number(block.segment_start) : fallbackStart;
+    // 没对齐的行优先用后端按「本节 [起点-终点]」内插出来的时间（segment_fallback），
+    // 再退回到上一处对齐时间：老任务没有 fallback 字段时行为不变。
+    const sectionTime = typeof block.segment_fallback === 'number'
+        ? Number(block.segment_fallback)
+        : null;
+    const base = aligned
+        ? Number(block.segment_start)
+        : (sectionTime !== null ? sectionTime : fallbackStart);
     if (typeof base !== 'number') {
         const hint = document.createElement('span');
         hint.className = 'note-shot-hint';
@@ -3931,10 +4057,15 @@ function buildBlockControls(block, fallbackStart) {
     if (inherited) {
         const hint = document.createElement('span');
         hint.className = 'note-shot-hint';
-        hint.textContent = base > 0
-            ? `沿用 ${formatBlockTime(base)}`
-            : '按首帧 00:00';
-        hint.title = '这一行没有自己的时间戳，沿用上一处；可用 −/+ 微调';
+        if (sectionTime !== null) {
+            hint.textContent = `未对齐，按本节 ${formatBlockTime(base)} 截`;
+            hint.title = '这一行没对齐到原话，时间按所在小节的时间段推算，可用 −/+ 微调';
+        } else {
+            hint.textContent = base > 0
+                ? `沿用 ${formatBlockTime(base)}`
+                : '按首帧 00:00';
+            hint.title = '这一行没有自己的时间戳，沿用上一处；可用 −/+ 微调';
+        }
         row.appendChild(hint);
     }
     let offset = blockOffsets.get(block.index) || 0;
@@ -4489,7 +4620,11 @@ async function downloadSummary() {
         return;
     }
     if (format === 'docx') {
-        await downloadDocxFile();
+        await downloadDocxFile('note');
+        return;
+    }
+    if (format === 'docx-gongwen') {
+        await downloadDocxFile('gongwen');
         return;
     }
     if (format === 'srt') {
@@ -4672,12 +4807,12 @@ async function downloadMarkdownFile() {
 
 // Word 由后端生成：.docx 是 zip 包，截图要嵌进包内；浏览器端没有现成的
 // Markdown→docx 组件，前端只负责把后端给的文件落盘。
-async function downloadDocxFile() {
+async function downloadDocxFile(style = 'note') {
     if (!currentTaskId) return validationError('没有可下载的任务');
     setDownloading(true);
     try {
         const response = await fetch(
-            `${API_BASE}/download/${encodeURIComponent(currentTaskId)}?format=docx`,
+            `${API_BASE}/download/${encodeURIComponent(currentTaskId)}?format=docx&style=${encodeURIComponent(style)}`,
             { cache: 'no-store' }
         );
         if (!response.ok) throw new Error(await extractErrorMessage(response, '生成 Word 文档失败'));

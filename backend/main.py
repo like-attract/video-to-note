@@ -27,7 +27,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import aiofiles
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -85,6 +85,7 @@ from .llm_summarizer import (
 from .bili_login import BiliLoginManager
 from .douyin_login import DouyinLoginManager
 from . import notes_edit
+from . import semantic
 from .transcript import (
     TranscriptSegment,
     format_timestamp,
@@ -117,6 +118,8 @@ WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 WHISPER_CACHE_DIR = Path(
     os.getenv("WHISPER_CACHE_DIR", str(WORKSPACE_DIR / "_model_cache"))
 ).resolve()
+# 高级档句向量模型下载到这里；轻量档随包内置，不用缓存目录
+semantic.configure_cache(WHISPER_CACHE_DIR / "embedding")
 # workspace/ 下两个面向人的产物目录。转录稿单独一个目录而不是混进 notes/：先转写、后生成
 # 笔记的同一视频会各留一份，分开摆一眼看得清，不用靠【转录】后缀在一堆文件里认。
 NOTES_DIR_NAME = "notes"
@@ -213,7 +216,7 @@ async def app_lifespan(_: FastAPI):
         yield
 
 
-app = FastAPI(title="VideoToNo API", version="1.5.0", lifespan=app_lifespan)
+app = FastAPI(title="VideoToNo API", version="1.5.2", lifespan=app_lifespan)
 
 
 def is_loopback_client(host: str | None) -> bool:
@@ -1362,8 +1365,20 @@ async def asr_providers() -> dict[str, Any]:
     }
 
 
+def _embedding_scorer(model_id: str) -> tuple[Any, str, bool]:
+    """解析生效的句向量模型；高级档没装时回退轻量档，保持与设置面板提示一致。"""
+    scorer = semantic.get_scorer(model_id)
+    if scorer is not None:
+        return scorer, model_id, False
+    if model_id != semantic.DEFAULT_MODEL:
+        fallback = semantic.get_scorer(semantic.DEFAULT_MODEL)
+        if fallback is not None:
+            return fallback, semantic.DEFAULT_MODEL, True
+    return None, model_id, False
+
+
 @app.get("/api/task/{task_id}/blocks")
-async def get_task_blocks(task_id: str) -> dict[str, Any]:
+async def get_task_blocks(task_id: str, embedding: str = Query("light")) -> dict[str, Any]:
     """把笔记切成块，并把每块对到转写分段上（点哪行截哪行的基础）。
 
     块序号是**唯一真源**：前端渲染完按这个顺序给 DOM 打 ``data-block-index``，
@@ -1402,8 +1417,13 @@ async def get_task_blocks(task_id: str) -> dict[str, Any]:
         except (OSError, ValueError, TypeError):
             segments = []
 
-    times = notes_edit.resolve_block_times(blocks, segments)
-    payload = notes_edit.blocks_payload(blocks)
+    scorer, effective_embedding, embedding_fallback = _embedding_scorer(embedding)
+    alignments = notes_edit.align_blocks(blocks, segments, scorer=scorer) if segments else []
+    payload = notes_edit.blocks_payload(blocks, alignments)
+    # 没对齐的行也各给一个参考时间：按所在小节的 [起点-终点] 内插，避免整段显示同一秒
+    estimates = (
+        notes_edit.block_time_estimates(blocks, alignments, segments) if segments else []
+    )
     shot_state = read_shot_state(task_id)
     images_by_block: dict[int, list[dict[str, Any]]] = {}
     for image in shot_state.get("images") or []:
@@ -1412,20 +1432,106 @@ async def get_task_blocks(task_id: str) -> dict[str, Any]:
         except (TypeError, ValueError):
             continue
         images_by_block.setdefault(index, []).append(image)
-    for entry, info in zip(payload, times):
+    # 每块都给一个「该截哪一秒」：笔记自带 [MM:SS] > 与转写分段对齐 > 按小节内插的估计
+    # > 沿用上一块。估计值排在沿用之前，是为了让一整节里没对齐的行不挤在同一秒上。
+    last_seconds: float | None = None
+    for position, entry in enumerate(payload):
         entry["images"] = images_by_block.get(int(entry["index"]), [])
-        seconds = info.get("seconds")
+        seconds = notes_edit.parse_timestamp(blocks[position].text)
+        source = "note" if seconds is not None else None
+        if seconds is None:
+            segment_index = entry.get("segment_index")
+            if isinstance(segment_index, int) and 0 <= segment_index < len(segments):
+                seconds = float(segments[segment_index].start)
+                source = "aligned"
+        if seconds is None and 0 <= position < len(estimates) and estimates[position] is not None:
+            seconds, source = float(estimates[position]), "inherited"
+            entry["segment_fallback"] = round(float(seconds), 1)
+        if seconds is None and last_seconds is not None:
+            seconds, source = last_seconds, "inherited"
         if seconds is not None:
             entry["segment_start"] = round(float(seconds), 1)
-            # note=笔记自带时间戳 / aligned=对上转写 / inherited=沿用上一块
-            entry["time_source"] = info.get("source")
+            # note=笔记自带时间戳 / aligned=对上转写 / inherited=沿用上一块或本节估计
+            entry["time_source"] = source
+            last_seconds = float(seconds)
+        elif 0 <= position < len(estimates) and estimates[position] is not None:
+            entry["segment_fallback"] = round(float(estimates[position]), 1)
     return {
         "task_id": task_id,
         "block_count": len(blocks),
         "segment_count": len(segments),
         # 有没有「能用的时间」才算数：笔记自带时间戳时，没有 transcript.json 也能定位
         "aligned": any(entry.get("segment_start") is not None for entry in payload),
+        "align": notes_edit.align_summary(alignments) if segments else None,
+        "semantic": {**semantic.status(effective_embedding), "requested": embedding, "fallback": embedding_fallback},
         "blocks": payload,
+    }
+
+
+@app.get("/api/task/{task_id}/align_report")
+async def get_task_align_report(task_id: str, embedding: str = Query("light")) -> dict[str, Any]:
+    """对齐明细：每行对到了哪一段、靠字面还是语义命中、分数多少。
+
+    给"命中率自测"用——前端不消费这个接口，测试时直接看表格即可。
+    """
+    try:
+        directory = task_directory(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+    notes_path = directory / "notes.md"
+    if not notes_path.is_file():
+        raise HTTPException(status_code=404, detail="笔记正文不存在")
+    try:
+        markdown = notes_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
+    blocks = notes_edit.parse_blocks(markdown)
+    segments: list[TranscriptSegment] = []
+    transcript_path = directory / "transcript.json"
+    if transcript_path.is_file():
+        try:
+            payload = json.loads(transcript_path.read_text(encoding="utf-8"))
+            segments = [
+                TranscriptSegment(
+                    float(item.get("start") or 0),
+                    float(item.get("end") or 0),
+                    str(item.get("text") or ""),
+                )
+                for item in (payload.get("segments") or [])
+                if isinstance(item, dict)
+            ]
+        except (OSError, ValueError, TypeError):
+            segments = []
+    scorer, effective_embedding, embedding_fallback = _embedding_scorer(embedding)
+    alignments = notes_edit.align_blocks(blocks, segments, scorer=scorer) if segments else []
+    rows: list[dict[str, Any]] = []
+    for block, alignment in zip(blocks, alignments, strict=False):
+        if block.kind in {"heading", "hr"}:
+            continue
+        row: dict[str, Any] = {
+            "index": block.index,
+            "kind": block.kind,
+            "text": notes_edit.match_text(block)[:40],
+            "matched": alignment is not None,
+        }
+        if alignment is not None and 0 <= alignment.segment_index < len(segments):
+            segment = segments[alignment.segment_index]
+            row.update(
+                {
+                    "segment_index": alignment.segment_index,
+                    "start": round(float(segment.start), 1),
+                    "segment_text": str(segment.text)[:60],
+                    "score": alignment.score,
+                    "semantic": alignment.semantic,
+                    "method": alignment.method,
+                }
+            )
+        rows.append(row)
+    return {
+        "task_id": task_id,
+        "align": notes_edit.align_summary(alignments) if segments else None,
+        "semantic": {**semantic.status(effective_embedding), "requested": embedding, "fallback": embedding_fallback},
+        "rows": rows,
     }
 
 
@@ -2650,6 +2756,115 @@ def _missing_key_message(model_type: str, base_url: str | None, resolved: dict[s
     )
 
 
+class EmbeddingDownloadPayload(BaseModel):
+    model: str = "quality"
+
+
+# 句向量高级档下载：同一时间只跑一个，进度按字节上报，前端轮询这个任务
+EMBEDDING_JOB_RETENTION_SECONDS = 600
+embedding_download_jobs: dict[str, dict[str, Any]] = {}
+embedding_download_jobs_lock = threading.Lock()
+embedding_download_guard = threading.Lock()
+
+
+def _public_embedding_job(job: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in job.items() if not key.startswith("_")}
+
+
+def _update_embedding_job(job_id: str, **fields: Any) -> None:
+    with embedding_download_jobs_lock:
+        job = embedding_download_jobs.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _run_embedding_download(job_id: str, model_id: str) -> None:
+    with embedding_download_guard:
+        _update_embedding_job(job_id, state="downloading", message="正在连接下载源…")
+
+        def report(done: int, total: int) -> None:
+            _update_embedding_job(
+                job_id,
+                downloaded=int(done),
+                total=int(total),
+                message=(
+                    f"正在下载 {done // (1024 * 1024)} / {max(total, 1) // (1024 * 1024)} MB"
+                    if total
+                    else f"已下载 {done // (1024 * 1024)} MB"
+                ),
+            )
+
+        try:
+            directory = semantic.download_model(model_id, progress=report)
+            _update_embedding_job(
+                job_id,
+                state="completed",
+                model_dir=str(directory),
+                message="模型已下载完成，重新打开笔记即可生效",
+                finished_at=time.time(),
+            )
+        except Exception as exc:  # pragma: no cover - 网络异常走这里
+            _update_embedding_job(
+                job_id,
+                state="failed",
+                message=f"下载失败：{exc}",
+                finished_at=time.time(),
+            )
+
+
+@app.get("/api/embedding-models")
+async def embedding_models_status(active: str = Query("light")) -> dict[str, Any]:
+    with embedding_download_jobs_lock:
+        jobs = [_public_embedding_job(job) for job in embedding_download_jobs.values()]
+    return {
+        "models": semantic.catalog(),
+        "default": semantic.DEFAULT_MODEL,
+        "gpu": semantic.gpu_available(),
+        "active": active,
+        "status": semantic.status(active),
+        "jobs": jobs,
+    }
+
+
+@app.post("/api/embedding-models/download")
+async def start_embedding_download(payload: EmbeddingDownloadPayload) -> dict[str, Any]:
+    model_id = (payload.model or "").strip()
+    if model_id not in semantic.MODELS or semantic.MODELS[model_id].builtin:
+        raise HTTPException(status_code=400, detail="该模型是内置档，无需下载")
+    if semantic.resolve_model_dir(model_id) is not None:
+        return {"state": "completed", "message": "模型已在本机"}
+    running = [
+        job for job in embedding_download_jobs.values() if job.get("state") == "downloading"
+    ]
+    if running:
+        return {"job_id": running[0]["job_id"], "state": "downloading"}
+    job_id = uuid.uuid4().hex
+    with embedding_download_jobs_lock:
+        embedding_download_jobs[job_id] = {
+            "job_id": job_id,
+            "model": model_id,
+            "state": "queued",
+            "downloaded": 0,
+            "total": 0,
+            "message": "排队中",
+            "started_at": time.time(),
+        }
+    thread = threading.Thread(
+        target=_run_embedding_download, args=(job_id, model_id), daemon=True
+    )
+    thread.start()
+    return {"job_id": job_id, "state": "queued"}
+
+
+@app.get("/api/embedding-models/download/{job_id}")
+async def embedding_download_status(job_id: str) -> dict[str, Any]:
+    with embedding_download_jobs_lock:
+        job = embedding_download_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="下载任务不存在")
+        return _public_embedding_job(job)
+
+
 @app.get("/api/llm-keys")
 async def get_llm_keys(base_url: str = "", provider: str = "") -> dict[str, Any]:
     """列出本机保存的接口 Key（只有掩码）；带 base_url 时顺带回答"这个地址存了没有"。"""
@@ -3294,6 +3509,8 @@ async def get_image(task_id: str, filename: str) -> FileResponse:
 async def download_summary_markdown(
     task_id: str,
     format: Literal["markdown", "docx"] = "markdown",
+    style: Literal["note", "gongwen"] = "note",
+    toc: bool = False,
 ) -> Response:
     task = tasks.get(task_id)
     if not task:
@@ -3323,7 +3540,7 @@ async def download_summary_markdown(
             from .docx_export import markdown_to_docx
 
             content = await asyncio.to_thread(
-                markdown_to_docx, note_text, task_dir, str(title)
+                markdown_to_docx, note_text, task_dir, str(title), style, toc
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"生成 Word 文档失败：{exc}")
@@ -4003,13 +4220,6 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
         screenshot_interval = request._effective_screenshot_interval()
         shot_state = read_shot_state(task_id)
         shot_state["mode"] = screenshot_mode
-        if screenshot_mode in {"interval", "locate"} and source_kind == VideoSource.BILIBILI and not is_local:
-            # 未登录时平台只下发 480P，高档位会静默降级——提前探测一次，把提示挂到面板和日志上
-            _, login_warning = await asyncio.to_thread(
-                video_processor.bili_login_state, bili_cookie
-            )
-        else:
-            login_warning = ""
         if screenshot_mode == "locate" and not is_local:
             # 定位档：生成时登记来源并立即在后台自动下载所选清晰度的素材源，
             # 面板显示下载进度，就绪后即可点正文块插图（用户 2026-12-11 要求自动下载）。
@@ -4027,8 +4237,6 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 error=None,
                 downloaded=False,
             )
-            if login_warning:
-                shot_state["source"]["warning"] = login_warning
             if expected_duration:
                 shot_state.setdefault("baseline_duration", round(expected_duration, 1))
             write_shot_state(task_id, shot_state)
@@ -4087,7 +4295,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 progress=100,
                 error=None,
                 downloaded=True,
-                warning=login_warning or None,
+                warning=None,
             )
             if signature:
                 shot_state["timeline_signature"] = signature

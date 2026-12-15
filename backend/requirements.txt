@@ -13,3 +13,9 @@ python-docx>=1.1,<2
 pystray>=0.19,<1
 mcp>=1.0,<2
 websockets>=13,<16
+
+# 可选：本地句向量语义对齐（backend/semantic.py，给笔记行定位字幕段用）。
+# 不装也能跑：模型或运行库缺失时自动退回字面相似度，只影响对齐命中率。
+# onnxruntime>=1.17,<2
+# tokenizers>=0.20,<1
+# numpy>=1.26,<3

@@ -1,25 +1,36 @@
 """笔记块模型与按块插图的单元测试（不碰网络、不碰大模型）。"""
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
+from backend import main
 from backend.notes_edit import (
     Block,
+    Section,
     align_blocks,
     block_hash,
     block_image_files,
+    block_time_estimates,
+    block_time_range,
     blocks_payload,
     dice_similarity,
     insert_image_after_block,
     match_text,
+    normalize_list_images,
     parse_blocks,
+    parse_clock,
     parse_timestamp,
     remove_image,
     replace_image,
     resolve_block_times,
+    section_map,
 )
+from backend.transcript import TranscriptSegment
 
 SAMPLE = """# 课程标题
 
@@ -121,14 +132,22 @@ def test_insert_image_after_paragraph_adds_blank_line_then_image():
     assert len(parse_blocks(updated)) == len(blocks) + 1
 
 
-def test_insert_image_after_list_item_uses_four_space_continuation():
-    blocks = parse_blocks(SAMPLE)
-    item_index = next(block.index for block in blocks if "列表第一项" in block.text)
-    updated = insert_image_after_block(SAMPLE, item_index, "续行", "shots/shot_2.jpg")
-    assert "    ![续行](shots/shot_2.jpg)" in updated
-    reparsed = parse_blocks(updated)
-    item = next(block for block in reparsed if "列表第一项" in block.text)
-    assert "shot_2.jpg" in item.text  # 图还在同一个列表项块里
+def test_insert_image_after_list_item_becomes_own_block():
+    """截图一律独立成块：块序号是截图与时间对齐的唯一真源。
+
+    这里曾与上游实现相反（上游把图缩进 4 空格续进列表项，避免劈断列表）。改成独立
+    块的理由：缩进续行的图在 ``parse_blocks`` 里仍属于列表项那个块，前端按块序号
+    ``data-block-index`` 打标记时它和列表项共用一个序号，点列表项截到的图会挂在整段
+    文字上；独立成块后每张图有自己的序号，``normalize_list_images`` 负责把旧笔记里
+    缩进图的写法搬出来（幂等）。
+    """
+    notes = "- 第一行\n- 第二行\n\n正文"
+    updated = insert_image_after_block(notes, 1, "截图", "frames/a.jpg")
+    assert "    ![" not in updated
+    blocks = parse_blocks(updated)
+    kinds = [block.kind for block in blocks]
+    assert kinds == ["list_item", "list_item", "image", "paragraph"]
+    assert blocks[2].text == "![截图](frames/a.jpg)"
 
 
 def test_insert_image_out_of_range_raises():
@@ -161,6 +180,7 @@ def test_blocks_payload_includes_alignment_fields_only_when_matched():
     assert matched and matched[0]["index"] == 1
     assert matched[0]["score"] > 0
     assert all({"index", "kind", "hash", "text"} <= set(entry) for entry in payload)
+
 
 def test_block_image_files_finds_following_images() -> None:
     markdown = "# 标题\n\n- 第一项\n    ![截图](frames/shot_1s.jpg)\n\n下一段\n\n![截图](frames/shot_2s.jpg)\n"
@@ -224,3 +244,161 @@ def test_resolve_block_times_prefers_note_timestamps_then_inherits():
     assert times[2]["source"] == "note" and times[2]["seconds"] == 12.0
     assert times[3]["source"] == "inherited" and times[3]["seconds"] == 12.0
     assert times[4]["source"] == "note" and times[4]["seconds"] == 50.0
+
+
+# ---- 以下为新增：按「标题时间段」定窗对齐 + 节内估时 ----
+
+
+def _segments(count: int = 400, step: float = 10.0) -> list[TranscriptSegment]:
+    return [
+        TranscriptSegment(start=i * step, end=(i + 1) * step, text=f"第{i}段讲的是话题{i}")
+        for i in range(count)
+    ]
+
+
+def _make_task(tmp_path: Path, notes: str, segments: list[TranscriptSegment]) -> str:
+    task_id = "notes-task"
+    directory = tmp_path / task_id
+    directory.mkdir()
+    (directory / "notes.md").write_text(notes, encoding="utf-8")
+    (directory / "task.json").write_text(json.dumps({"task_id": task_id}), encoding="utf-8")
+    (directory / "transcript.json").write_text(
+        json.dumps({"segments": [segment.to_dict() for segment in segments]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return task_id
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("00:19", 19.0),
+        ("04:42", 282.0),
+        ("1:02:03", 3723.0),
+        ("00:00", 0.0),
+        ("", None),
+        ("abc", None),
+        ("1:2:3:4", None),
+    ],
+)
+def test_parse_clock(value: str, expected: float | None) -> None:
+    assert parse_clock(value) == expected
+
+
+def test_block_time_range_reads_heading_stamp() -> None:
+    blocks = parse_blocks("## 工具定位与下载 [04:42-06:00]\n\n正文\n")
+    assert block_time_range(blocks[0]) == (282.0, 360.0)
+    assert block_time_range(parse_blocks("## 纯标题\n\n正文\n")[0]) is None
+
+
+def test_section_map_covers_heading_and_body() -> None:
+    blocks = parse_blocks(
+        "# 视频笔记\n\n## 开场 [00:00-00:20]\n\n第一行\n\n## 收尾 [03:20-03:40]\n\n第二行\n"
+    )
+    sections = section_map(blocks)
+    assert sections[0] is None  # 第一个带时间的标题之前不归任何节
+    opened = sections[2]  # 「## 开场」标题块
+    assert isinstance(opened, Section)
+    assert (opened.start, opened.end) == (0.0, 20.0)
+    closing = sections[-1]
+    assert isinstance(closing, Section)
+    assert (closing.start, closing.end) == (200.0, 220.0)
+
+
+def test_section_map_fills_missing_end_with_next_start() -> None:
+    blocks = parse_blocks("## 一节 [01:00]\n\n正文\n\n## 二节 [02:00-02:20]\n\n正文二\n")
+    sections = section_map(blocks)
+    assert isinstance(sections[0], Section)
+    assert sections[0].start == 60.0
+    assert sections[0].end == 120.0  # 只写起点时终点取下一节起点
+
+
+def test_align_blocks_uses_section_window_for_far_jump() -> None:
+    # 一条概括跳到 30 分钟处：只看游标后 60 段对不上；按节定窗后应命中第 180 段
+    segments = _segments()
+    segments[180] = TranscriptSegment(1800.0, 1810.0, "ZEBRA 出现在这里")
+    blocks = parse_blocks(
+        "# 视频笔记\n\n## 开场 [00:00-00:20]\n\n第0段讲的是话题0\n\n"
+        "## 远端 [30:00-30:30]\n\nZEBRA 出现在这里\n"
+    )
+    alignments = align_blocks(blocks, segments)
+    assert alignments[2] is not None and alignments[2].segment_index == 0
+    assert alignments[4] is not None and alignments[4].segment_index == 180
+
+
+def test_align_blocks_without_section_ranges_keeps_lookahead() -> None:
+    segments = _segments()
+    segments[180] = TranscriptSegment(1800.0, 1810.0, "ZEBRA 出现在这里")
+    blocks = parse_blocks("# 视频笔记\n\n第0段讲的是话题0\n\nZEBRA 出现在这里\n")
+    alignments = align_blocks(blocks, segments)
+    assert alignments[1] is not None and alignments[1].segment_index == 0
+    assert alignments[2] is None  # 没有小节区间时仍守 lookahead，旧行为不变
+
+
+def test_block_time_estimates_interpolate_inside_section() -> None:
+    segments = [
+        TranscriptSegment(0, 10, "第0段讲的是话题0"),
+        TranscriptSegment(10, 20, "第1段讲的是话题1"),
+        TranscriptSegment(20, 30, "第2段讲的是话题2"),
+    ]
+    blocks = parse_blocks(
+        "## 一节 [00:00-00:30]\n\n第0段讲的是话题0\n\n模型自己补的一句\n\n第2段讲的是话题2\n"
+    )
+    alignments = align_blocks(blocks, segments)
+    assert alignments[2] is None  # 中间那句对不上原话
+    estimates = block_time_estimates(blocks, alignments, segments)
+    assert estimates[0] == pytest.approx(0.0)
+    assert estimates[1] == pytest.approx(0.0)
+    assert estimates[2] == pytest.approx(10.0)  # 0s 与 20s 的中点是 10s
+    assert estimates[3] == pytest.approx(20.0)
+
+
+def test_block_time_estimates_stay_none_before_first_section() -> None:
+    blocks = parse_blocks("# 视频笔记\n\n## 一节 [00:10-00:20]\n\n第1段讲的是话题1\n")
+    segments = [TranscriptSegment(10, 20, "第1段讲的是话题1")]
+    estimates = block_time_estimates(blocks, align_blocks(blocks, segments), segments)
+    assert estimates[0] is None  # 第一节之前没有参考时间，交给前端旧兜底
+    assert estimates[2] == pytest.approx(10.0)
+
+
+def test_blocks_endpoint_exposes_section_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(main.semantic, "get_scorer", lambda *args, **kwargs: None)  # 测试不加载真模型
+    segments = [
+        TranscriptSegment(0, 10, "第0段讲的是话题0"),
+        TranscriptSegment(10, 20, "第1段讲的是话题1"),
+        TranscriptSegment(20, 30, "第2段讲的是话题2"),
+    ]
+    notes = (
+        "# 视频笔记\n\n## 一节 [00:00-00:30]\n\n第0段讲的是话题0\n\n"
+        "模型自己补的一句\n\n第2段讲的是话题2\n"
+    )
+    task_id = _make_task(tmp_path, notes, segments)
+    response = TestClient(main.app).get(f"/api/task/{task_id}/blocks")
+    assert response.status_code == 200
+    payload = {entry["text"].strip(): entry for entry in response.json()["blocks"]}
+    first = payload["第0段讲的是话题0"]
+    assert first["segment_start"] == 0.0 and first["time_source"] in {"aligned", "note"}
+    # 对不上原话的行也给参考时间：本节内插值（这里是 0s 与 20s 的中点 10s），
+    # 标成 inherited 让前端按「参考时间」弱化显示，而不是留空按钮不可点。
+    middle = payload["模型自己补的一句"]
+    assert middle["segment_start"] == pytest.approx(10.0)
+    assert middle["time_source"] == "inherited"
+    assert middle["segment_fallback"] == pytest.approx(10.0)
+    last = payload["第2段讲的是话题2"]
+    assert last["segment_start"] == 20.0
+
+
+def test_normalize_list_images_detaches_indented_image() -> None:
+    notes = "- 给每个字编号。\n    ![截图](frames/shot_85s.jpg)\n- 下一行\n"
+    updated, moved = normalize_list_images(notes)
+    assert moved == 1
+    assert "![截图](frames/shot_85s.jpg)" in updated.split("\n")
+    kinds = [block.kind for block in parse_blocks(updated)]
+    assert "image" in kinds
+    # 再跑一次是幂等的
+    again, moved_again = normalize_list_images(updated)
+    assert moved_again == 0
+    assert again == updated
