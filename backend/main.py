@@ -1377,6 +1377,35 @@ def _embedding_scorer(model_id: str) -> tuple[Any, str, bool]:
     return None, model_id, False
 
 
+NOTES_MIGRATION_BACKUP = "notes.md.bak-1.5.1"
+
+
+def _read_notes_markdown(directory: Path) -> str:
+    """读 notes.md；老笔记里「列表项后 4 空格缩进的图片续行」在这里统一迁移成独立图片块。
+
+    1.5.1 及以前在列表项下插图写的是缩进续行，解析时图片被并进列表项文字、截图控件
+    挂到错误的行上。只在真有图片要搬时才写盘，写之前先把原文件备份成
+    ``notes.md.bak-1.5.1``（已存在就不覆盖，保留最早的原始版本）；备份或写盘失败就
+    保持原样返回，宁可这次显示旧样子也不丢用户笔记。
+    """
+    notes_path = directory / "notes.md"
+    markdown = notes_path.read_text(encoding="utf-8")
+    migrated, moved = notes_edit.normalize_list_images(markdown)
+    if not moved:
+        return markdown
+    backup = directory / NOTES_MIGRATION_BACKUP
+    if not backup.exists():
+        try:
+            backup.write_text(markdown, encoding="utf-8")
+        except OSError:
+            return markdown
+    try:
+        notes_path.write_text(migrated, encoding="utf-8")
+    except OSError:
+        return markdown
+    return migrated
+
+
 @app.get("/api/task/{task_id}/blocks")
 async def get_task_blocks(task_id: str, embedding: str = Query("light")) -> dict[str, Any]:
     """把笔记切成块，并把每块对到转写分段上（点哪行截哪行的基础）。
@@ -1389,13 +1418,18 @@ async def get_task_blocks(task_id: str, embedding: str = Query("light")) -> dict
         directory = task_directory(task_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+    has_notes = (directory / "notes.md").is_file()
     notes_path = directory / "notes.md"
-    if not notes_path.is_file():
+    if not has_notes:
         notes_path = directory / "transcript.md"
     if not notes_path.is_file():
         raise HTTPException(status_code=404, detail="笔记正文不存在")
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = (
+            _read_notes_markdown(directory)
+            if has_notes
+            else notes_path.read_text(encoding="utf-8")
+        )
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
 
@@ -1482,7 +1516,7 @@ async def get_task_align_report(task_id: str, embedding: str = Query("light")) -
     if not notes_path.is_file():
         raise HTTPException(status_code=404, detail="笔记正文不存在")
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(directory)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
     blocks = notes_edit.parse_blocks(markdown)
@@ -1546,7 +1580,7 @@ async def get_task_note(task_id: str) -> dict[str, Any]:
     if not notes_path.is_file():
         raise HTTPException(status_code=404, detail="笔记正文不存在")
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(directory)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
     return {"task_id": task_id, "markdown": markdown}
@@ -1774,6 +1808,22 @@ async def _ensure_shot_baseline(task_id: str, state: dict[str, Any]) -> dict[str
     return state
 
 
+def _shot_quality_warning(actual_height: int | None, quality: str) -> str | None:
+    """素材源实际高度低于档位要求时才提示「只拿到 XXP」。
+
+    1.5.2 之前这里靠**下载前**探一次 B 站登录态（``bili_login_state``）来预告
+    480P 降级，但那个探测本身会误报（已登录、下载也成功时仍提示登录失效）。
+    改成下载完成后按真实分辨率判断：没降级就一句话都不说，降级了给的是事实。
+    """
+    min_height = SHOT_QUALITY_MIN_HEIGHTS.get(quality, 360)
+    if actual_height is not None and actual_height < min_height:
+        return (
+            f"实际只拿到 {actual_height}P：B 站没有下发更高清晰度"
+            "（720P 需登录，1080P 需大会员）"
+        )
+    return None
+
+
 async def _download_shot_source(
     task_id: str,
     url: str,
@@ -1861,16 +1911,10 @@ async def _download_shot_source(
     duration = await video_processor.media_duration(path)
     signature = await video_processor.timeline_signature(path)
     dimensions = await asyncio.to_thread(video_processor.media_dimensions, path)
-    min_height = SHOT_QUALITY_MIN_HEIGHTS.get(quality, 360)
     actual_height = dimensions[1] if dimensions else None
     # 只有真的没拿到档位要求的清晰度才提示；下载成功时必须清掉旧 warning，
     # 否则登录态那一类过时提示会一直挂在面板上（用户 2026-12-11 反馈）。
-    warning = None
-    if actual_height is not None and actual_height < min_height:
-        warning = (
-            f"实际只拿到 {actual_height}P：B 站没有下发更高清晰度"
-            "（720P 需登录，1080P 需大会员）"
-        )
+    warning = _shot_quality_warning(actual_height, quality)
     state = read_shot_state(task_id)
     state["quality"] = quality
     state["source"].update(
@@ -2143,7 +2187,7 @@ async def _block_start_seconds(task_id: str, block_index: int) -> float | None:
     if not notes_path.is_file():
         return None
     try:
-        blocks = notes_edit.parse_blocks(notes_path.read_text(encoding="utf-8"))
+        blocks = notes_edit.parse_blocks(_read_notes_markdown(directory))
     except OSError:
         return None
     if block_index >= len(blocks):
@@ -2191,7 +2235,7 @@ async def insert_shot(task_id: str, payload: ShotInsertRequest) -> dict[str, Any
     if image_path is None:
         raise HTTPException(status_code=500, detail="取帧失败：视频里没有可解码的画面")
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(notes_path.parent)
         replaced: list[str] = []
         in_place = False
         if payload.replace_file:
@@ -2305,7 +2349,7 @@ async def upload_shot_image(
         name = f"clip_{block_index}_{time.time_ns()}{suffix}"
     (frames_dir / name).write_bytes(data)
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(notes_path.parent)
         replaced: list[str] = []
         in_place = False
         if target_file:
@@ -2387,7 +2431,7 @@ async def delete_shot(task_id: str, name: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="非法文件名")
     notes_path = task_directory(task_id) / "notes.md"
     if notes_path.is_file():
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(notes_path.parent)
         updated, _count = notes_edit.remove_image(markdown, f"./frames/{name}")
         updated, _count_plain = notes_edit.remove_image(updated, f"frames/{name}")
         notes_path.write_text(updated, encoding="utf-8")
@@ -4284,18 +4328,24 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 video_processor.media_dimensions, video_path
             )
             shot_state["quality"] = request.screenshot_quality
+            actual_height = dimensions[1] if dimensions else None
             shot_state["source"].update(
                 kind=source_kind,
                 url=None if is_local else (source_url or None),
                 path=video_path.name,
                 duration=round(duration_value, 1),
                 width=dimensions[0] if dimensions else None,
-                height=dimensions[1] if dimensions else None,
+                height=actual_height,
                 ready=True,
                 progress=100,
                 error=None,
                 downloaded=True,
-                warning=None,
+                # 本地文件没有「B 站只下发 480P」这回事；链接源按实际分辨率判断降级
+                warning=(
+                    None
+                    if is_local
+                    else _shot_quality_warning(actual_height, request.screenshot_quality)
+                ),
             )
             if signature:
                 shot_state["timeline_signature"] = signature

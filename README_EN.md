@@ -20,6 +20,7 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 ## 🆕 What's New (v1.5.0 → v1.5.2)
 
+- **New AI clients can attach to MCP again**: DSH, recent Codex builds and Claude Code only speak Streamable HTTP, while we only served the legacy SSE endpoint. Both are now served on the same port — `http://127.0.0.1:8000/mcp` (Streamable HTTP) and the old `http://127.0.0.1:8000/mcp/sse` — and the sidebar "Connect an agent (MCP)" card was updated to match.
 - **Every line finds its timestamp**: alignment no longer scores a single caption line at a time — it scores a window of adjacent lines together, so a sentence the platform split into several short captions still lands on the right moment. Lines that still miss no longer share one timestamp for the whole note: they fall back to interpolation inside their section, and the UI dims those values.
 - **New "official document" Word style**: GB/T 9704 layout (3.7 / 3.5 / 2.8 / 2.6 cm margins, 16 pt FangSong body at fixed 28 pt line spacing, 22 pt title), automatic 一、/（一）/1./(1) heading numbers, an optional clickable table of contents, and page numbers starting from the body.
 - **Paraphrased lines still match**: local sentence-embedding alignment (bge-small-zh, with bge-base available to download) backs up lines whose wording was rewritten, and `GET /api/task/{id}/align_report` lists the matched segment, score and match kind for every block.
