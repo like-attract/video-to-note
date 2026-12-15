@@ -275,6 +275,8 @@ MCP server 会自动扫描 8000–8019 端口来找到已运行的 VideoToNo 服
 
 除了 MCP，VideoToNo 也提供 **Agent Skill**（`skills/video-to-note/`），供 WorkBuddy、Claude Code、pi 等支持技能的 agent 使用：agent 读取 `SKILL.md` 后，会自动调用本仓库附带的脚本完成「提交任务 → 轮询进度 → 取回笔记」全流程。**本机服务没在跑时脚本会自己后台把它拉起来**（不开界面、不进托盘，闲置一刻钟自动退出），第一次只需告诉 agent 便携版 exe 放在哪；任务与 MCP 相同，都由本地后端执行。
 
+> 两条路怎么选：客户端支持 MCP 就用 MCP（工具直接进工具列表）；只能跑命令、或客户端不支持 MCP 就用 Skill。Skill 只对本机 HTTP 接口说话，**不受 MCP 传输协议变化影响**，MCP 连不上时它照样能跑。
+
 ### 安装
 
 Skill 本身不含转写引擎，只是个「遥控器」：**本机要先有 VideoToNo**（[便携版 exe](https://github.com/like-attract/video-to-note/releases/latest) 或这份源码仓库），但不用先启动它。然后把 `skills/video-to-note/` 整个目录复制到 agent 的技能目录，例如：

@@ -275,6 +275,8 @@ The MCP server automatically scans ports 8000–8019 to locate a running VideoTo
 
 Besides MCP, VideoToNo also ships an **Agent Skill** (`skills/video-to-note/`) for skill-capable agents such as WorkBuddy, Claude Code and pi: the agent reads `SKILL.md`, then drives the bundled script through the full flow — submit a task, stream progress, and fetch the finished note. **If the local service isn't running, the script starts it in the background** (no window, no tray icon, exits on its own after 15 idle minutes); you only tell the agent where the portable exe lives, once. Tasks still run through the local backend, same as MCP.
 
+> Which one to pick: use MCP when your client supports it (tools show up in the tool list); use the Skill when the agent only has a shell or the client has no MCP support. The Skill only talks HTTP to the local service, so it is **unaffected by MCP transport changes** and keeps working even when MCP cannot connect.
+
 ### Install
 
 The Skill contains no transcription engine — it is a remote control. **VideoToNo must already exist on this machine** (the [portable exe](https://github.com/like-attract/video-to-note/releases/latest), or this source checkout), but you do not need to start it. Then copy the whole `skills/video-to-note/` directory into your agent's skills directory, for example:
