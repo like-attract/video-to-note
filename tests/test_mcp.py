@@ -500,3 +500,76 @@ def test_backend_client_calls_transcribe_and_transcript_routes() -> None:
             "http://127.0.0.1:8000/api/task/task-1/transcript?output_format=markdown",
         ),
     ]
+
+
+# ---- HTTP 传输层 ----
+# 背景：MCP 2025-03-26 起用 Streamable HTTP 取代 HTTP+SSE，新客户端（DSH、新版
+# Codex、Claude Code）只实现 streamable-http + stdio，连 SSEClientTransport 都
+# 不再 import。所以 /mcp 必须是 Streamable HTTP，/mcp/sse 只为老客户端保留。
+
+INITIALIZE_PAYLOAD = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "pytest", "version": "0"},
+    },
+}
+STREAMABLE_HEADERS = {
+    "Accept": "application/json, text/event-stream",
+    "Content-Type": "application/json",
+    # TestClient 默认 Host 是 testserver，会被 MCP 的 DNS rebinding 保护 421 掉
+    "Host": "127.0.0.1:8000",
+}
+
+
+def test_streamable_route_is_mounted_before_sse_mount() -> None:
+    """精确路径那条必须排在 Mount 前面。
+
+    Starlette 的 Mount 是前缀匹配，且子应用回 404 后不会回落到下一条路由——
+    /mcp/ 这种带尾斜杠的请求会先被 SSE 子应用吃掉（实测 404），所以顺序是有意义的。
+    """
+    from backend import main
+
+    paths = [
+        (type(route).__name__, getattr(route, "path", None))
+        for route in main.app.router.routes
+        if getattr(route, "path", None) == "/mcp"
+    ]
+    assert ("ExactPathMount", "/mcp") in paths, "Streamable HTTP 没挂到 /mcp"
+    assert ("Mount", "/mcp") in paths, "旧 SSE 端点 /mcp/sse 被拿掉了，老客户端会断"
+    assert paths.index(("ExactPathMount", "/mcp")) < paths.index(("Mount", "/mcp"))
+
+
+def test_streamable_http_handshake_and_tools_list() -> None:
+    """真握手一次再列工具：新客户端只走这条路，连不上等于整个功能不存在。
+
+    走的是主应用的 lifespan（session manager 在那里启动）——挂载子应用的 lifespan
+    不会被执行，漏了这一步每个请求都会以 "Task group is not initialized" 失败。
+    """
+    from fastapi.testclient import TestClient
+
+    from backend import main
+
+    with TestClient(main.app) as client:
+        # /mcp/ 带尾斜杠也要通：客户端填地址时常手滑带上
+        for path in ("/mcp", "/mcp/"):
+            response = client.post(path, json=INITIALIZE_PAYLOAD, headers=STREAMABLE_HEADERS)
+            assert response.status_code == 200, response.text
+            assert response.headers["content-type"].startswith("text/event-stream")
+            assert '"serverInfo"' in response.text
+            assert "VideoToNo" in response.text
+
+        session_id = response.headers.get("mcp-session-id")
+        assert session_id, "初始化响应没给 session id，会话没法续下去"
+
+        listed = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            headers={**STREAMABLE_HEADERS, "mcp-session-id": session_id},
+        )
+        assert listed.status_code == 200, listed.text
+        assert "transcribe_video" in listed.text
+        assert "get_transcript" in listed.text

@@ -1,7 +1,7 @@
 <p align="center">
   <img src="sources/icon.png" width="96" alt="VideoToNo 图标">
 </p>
-<h1 align="center">VideoToNo v1.5.0</h1>
+<h1 align="center">VideoToNo v1.5.2</h1>
 
 <p align="center"><em>把视频变成可回看的 Markdown 笔记</em></p>
 
@@ -17,16 +17,18 @@ VideoToNo 把「视频 → 结构化笔记」这条链路做成了一个**本地
 
 > 🤖 **Agent Skill 已上线**：把仓库里的 `skills/video-to-note/` 目录复制到 agent 的技能目录（WorkBuddy 是 `C:/Users/用户名/.workbuddy-ai/skills/`，Claude Code / pi 见各自约定），即可一句话生成视频笔记。**Skill 只是遥控器，本机要先有 VideoToNo**（便携版 exe 即可，不用先打开）。WorkBuddy 还能直接接本机 MCP，两条路的装法见下方「MCP / AI 客户端」与「Agent Skill」。详见 `skills/video-to-note/SKILL.md`。
 
-## 🆕 What's New（v1.4.8 → v1.5.0）
+## 🆕 What's New（v1.5.0 → v1.5.2）
 
-- **截图能对着笔记点了**：新建任务时选「定位截图」，笔记出来后在正文里把鼠标移到任意一行，就能截取那一行讲的画面——可以用 `−`/`+` 微调秒数，也可以把 Win+Shift+S 截好的图直接贴进去。清晰度可选 360p / 720p / 1080p，结果区下方有「截图素材源」面板，能换清晰度重下、上传本地视频、暂停后接着下、清理旧预览。原来的「定时截图」还在。
-- **新增在线语音识别**：识别设置里可以改用第三方服务（OpenAI 兼容接口 / 阿里云 / 腾讯云）做转写，不下载本机模型也能用。
-- **导出的 Word 更像正式文档**：改用 A4 页面，正文行距与段间距收紧，引用块加左侧竖线，表格表头带底纹且跨页重复，代码块里的中文不再变成别的字体；小标题字体不均的问题也修了。
-- **界面更顺手**：左侧配置栏可以整个收起，笔记区占满全宽；「最近任务」支持勾选批量清理，运行中的任务会自动跳过。
+- **新 AI 客户端又能连上 MCP 了**：DSH、新版 Codex、Claude Code 只认 Streamable HTTP，之前只开了旧 SSE 端点所以连不上。现在同一个端口两条都在：新地址 `http://127.0.0.1:8000/mcp`（Streamable HTTP），旧地址 `http://127.0.0.1:8000/mcp/sse` 继续可用；侧栏「让 agent 接入（MCP）」卡片同步更新。
+- **每一行都能对上时间了**：字幕对齐从「只看单条字幕」改成「按窗口把相邻几条字幕并起来一起打分」，一段话被平台拆成好几条碎字幕时也能命中正确位置；被改写措辞的行还能靠本地句向量语义对齐找回来（bge-small 内置、bge-base 可一键下载）。对不上的行按本节字幕插值，不再整篇共用一个秒数，界面会把这些行的时间弱化显示。
+- **Word 导出更像正式文档**：新增「公文样式」，按 GB/T 9704 排版（页边距、正文三号仿宋固定行距 28 磅、标题二号小标宋、四级序号、可选目录、页码从正文起算）；笔记里的公式（行内与块级）不再以原文导出，而是转成 Word 原生公式，可以直接用 Word 自带的公式编辑器（Alt+=）点开修改，不需要 MathType。
+- **列表里的图片独立成块**：列表行下方插入的图片不再被并进列表项（那会让截图挂在错误的行上），历史笔记自动迁移并备份原文件；图片行的悬停操作支持替换与删除。
 - 其他一些细节与小问题修复。
 
 <details>
-<summary>历史版本摘要（v1.4.8 及更早）</summary>
+<summary>历史版本摘要（v1.5.0 及更早）</summary>
+
+- **v1.5.0**：截图三档（定位 / 定时）与「截图素材源」面板；在线语音识别（OpenAI 兼容 / 阿里云 / 腾讯云）；A4 Word 版式、表格表头底纹、引用块竖线；左侧栏可收起、最近任务批量清理。
 
 - **v1.4.8**：`paraformer-zh` 转写进度实时可见；长音频后半段重复乱码自动拦截并改用 paraformer；20 分钟以上视频建议换更合适的转写模型；详细笔记结尾补写与输出额度提高。
 
@@ -72,7 +74,7 @@ VideoToNo 把「视频 → 结构化笔记」这条链路做成了一个**本地
 
 ## 🚀 便携版下载（推荐）
 
-普通用户无需安装 Python 或配置开发环境，直接下载 [最新 Release](https://github.com/like-attract/video-to-note/releases/latest) 中的 `VideoToNo-1.5.0-portable.exe`：
+普通用户无需安装 Python 或配置开发环境，直接下载 [最新 Release](https://github.com/like-attract/video-to-note/releases/latest) 中的 `VideoToNo-1.5.2-portable.exe`：
 
 1. 下载并双击 exe；
 2. 等待浏览器自动打开本地页面；
@@ -208,15 +210,19 @@ C:\Users\<用户名>\.workbuddy-ai\skills\video-to-note\
 {
   "mcpServers": {
     "video-to-note": {
-      "type": "sse",
-      "url": "http://127.0.0.1:8000/mcp/sse",
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp",
       "description": "VideoToNo 本地视频笔记服务"
     }
   }
 }
 ```
 
+`http` 是 **Streamable HTTP**（MCP 2025-03-26 起的标准远程传输），DSH、新版 Codex、Claude Code 这类客户端只认它和 stdio。`type` 字段各家叫法不同（`http` / `streamableHttp` / 留空让客户端自己判断），填了连不上就换一种写法。
+
 保存后打开 WorkBuddy 的「连接器」页，右上角「自定义连接器」里会看到 `video-to-note`，点一次**「信任」**才会真正加载（不点信任不会生效）。之后直接说「用 video-to-note 把这个视频转成文字稿」即可。端口不是 8000 就填实际端口——界面「让 agent 接入（MCP）」卡片里的「复制 JSON 配置」按钮生成的就是这段，只是少了 `description`。
+
+> 老客户端（还没支持 Streamable HTTP 的）继续用 `"type": "sse"` + `http://127.0.0.1:8000/mcp/sse`。两条地址同时可用，工具完全相同。
 
 > MCP 连的是「已经在跑的服务」，所以这条路要先把 VideoToNo 打开；Skill 那条路会自己把服务拉起来。两条路跑的任务都在本机，产物进同一个 `workspace/`。
 
@@ -225,7 +231,7 @@ WorkBuddy 自带模型，所以最省事的用法和上面一致：让它走 `tr
 ### Cherry Studio（备选，无需本机 Python）
 
 1. 启动 VideoToNo 后，打开 Cherry Studio「设置 → MCP 服务器 → 添加」；
-2. 类型选择 **Server-Sent Events (SSE)**，URL 填：
+2. 新版 Cherry Studio 选 **Streamable HTTP**，URL 填 `http://127.0.0.1:8000/mcp`；只提供 SSE 选项的旧版选 **Server-Sent Events (SSE)**，URL 填：
 
 ```text
 http://127.0.0.1:8000/mcp/sse
@@ -270,6 +276,8 @@ MCP server 会自动扫描 8000–8019 端口来找到已运行的 VideoToNo 服
 <summary>🧩 Agent Skill（进阶）</summary>
 
 除了 MCP，VideoToNo 也提供 **Agent Skill**（`skills/video-to-note/`），供 WorkBuddy、Claude Code、pi 等支持技能的 agent 使用：agent 读取 `SKILL.md` 后，会自动调用本仓库附带的脚本完成「提交任务 → 轮询进度 → 取回笔记」全流程。**本机服务没在跑时脚本会自己后台把它拉起来**（不开界面、不进托盘，闲置一刻钟自动退出），第一次只需告诉 agent 便携版 exe 放在哪；任务与 MCP 相同，都由本地后端执行。
+
+> 两条路怎么选：客户端支持 MCP 就用 MCP（工具直接进工具列表）；只能跑命令、或客户端不支持 MCP 就用 Skill。Skill 只对本机 HTTP 接口说话，**不受 MCP 传输协议变化影响**，MCP 连不上时它照样能跑。
 
 ### 安装
 

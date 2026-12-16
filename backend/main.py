@@ -18,6 +18,7 @@ import urllib.request
 import uuid
 import zipfile
 from collections import deque
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -26,10 +27,11 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import aiofiles
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import BaseRoute, Match
 
 
 # 自己的前端资源不能让操作系统决定类型：Windows 上 mimetypes 先读注册表
@@ -83,6 +85,7 @@ from .llm_summarizer import (
 from .bili_login import BiliLoginManager
 from .douyin_login import DouyinLoginManager
 from . import notes_edit
+from . import semantic
 from .transcript import (
     TranscriptSegment,
     format_timestamp,
@@ -115,6 +118,8 @@ WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 WHISPER_CACHE_DIR = Path(
     os.getenv("WHISPER_CACHE_DIR", str(WORKSPACE_DIR / "_model_cache"))
 ).resolve()
+# 高级档句向量模型下载到这里；轻量档随包内置，不用缓存目录
+semantic.configure_cache(WHISPER_CACHE_DIR / "embedding")
 # workspace/ 下两个面向人的产物目录。转录稿单独一个目录而不是混进 notes/：先转写、后生成
 # 笔记的同一视频会各留一份，分开摆一眼看得清，不用靠【转录】后缀在一堆文件里认。
 NOTES_DIR_NAME = "notes"
@@ -189,7 +194,29 @@ NOTE_IMAGE_REF_RE = re.compile(
     rf"(!\[[^\]]*\]\()(?:\./)?(?:{FRAMES_DIR_NAME}|images)/([^)]+)\)"
 )
 
-app = FastAPI(title="VideoToNo API", version="1.5.0")
+# Streamable HTTP 的会话管理器，在文件末尾挂载 /mcp 时填充。它必须在主应用的
+# lifespan 里启动：Starlette 的 Mount 不执行被挂载子应用的 lifespan，不启动的话
+# 每个请求都会以 "Task group is not initialized" 失败。这里用模块级变量而不是
+# 直接 import，是因为 MCP 的挂载发生在文件末尾（避免缺 mcp 依赖时整个服务起不来）。
+MCP_STREAMABLE_MANAGER: Any = None
+_MCP_STREAMABLE_STARTED = False
+
+
+@asynccontextmanager
+async def app_lifespan(_: FastAPI):
+    global _MCP_STREAMABLE_STARTED
+    manager = MCP_STREAMABLE_MANAGER
+    # 同一个 manager 的 run() 只能进一次（SDK 内部有 _has_started 断言），
+    # 测试里反复进出 lifespan 时按"已启动"直接放行。
+    if manager is None or _MCP_STREAMABLE_STARTED:
+        yield
+        return
+    _MCP_STREAMABLE_STARTED = True
+    async with manager.run():
+        yield
+
+
+app = FastAPI(title="VideoToNo API", version="1.5.2", lifespan=app_lifespan)
 
 
 def is_loopback_client(host: str | None) -> bool:
@@ -1338,8 +1365,49 @@ async def asr_providers() -> dict[str, Any]:
     }
 
 
+def _embedding_scorer(model_id: str) -> tuple[Any, str, bool]:
+    """解析生效的句向量模型；高级档没装时回退轻量档，保持与设置面板提示一致。"""
+    scorer = semantic.get_scorer(model_id)
+    if scorer is not None:
+        return scorer, model_id, False
+    if model_id != semantic.DEFAULT_MODEL:
+        fallback = semantic.get_scorer(semantic.DEFAULT_MODEL)
+        if fallback is not None:
+            return fallback, semantic.DEFAULT_MODEL, True
+    return None, model_id, False
+
+
+NOTES_MIGRATION_BACKUP = "notes.md.bak-1.5.1"
+
+
+def _read_notes_markdown(directory: Path) -> str:
+    """读 notes.md；老笔记里「列表项后 4 空格缩进的图片续行」在这里统一迁移成独立图片块。
+
+    1.5.1 及以前在列表项下插图写的是缩进续行，解析时图片被并进列表项文字、截图控件
+    挂到错误的行上。只在真有图片要搬时才写盘，写之前先把原文件备份成
+    ``notes.md.bak-1.5.1``（已存在就不覆盖，保留最早的原始版本）；备份或写盘失败就
+    保持原样返回，宁可这次显示旧样子也不丢用户笔记。
+    """
+    notes_path = directory / "notes.md"
+    markdown = notes_path.read_text(encoding="utf-8")
+    migrated, moved = notes_edit.normalize_list_images(markdown)
+    if not moved:
+        return markdown
+    backup = directory / NOTES_MIGRATION_BACKUP
+    if not backup.exists():
+        try:
+            backup.write_text(markdown, encoding="utf-8")
+        except OSError:
+            return markdown
+    try:
+        notes_path.write_text(migrated, encoding="utf-8")
+    except OSError:
+        return markdown
+    return migrated
+
+
 @app.get("/api/task/{task_id}/blocks")
-async def get_task_blocks(task_id: str) -> dict[str, Any]:
+async def get_task_blocks(task_id: str, embedding: str = Query("light")) -> dict[str, Any]:
     """把笔记切成块，并把每块对到转写分段上（点哪行截哪行的基础）。
 
     块序号是**唯一真源**：前端渲染完按这个顺序给 DOM 打 ``data-block-index``，
@@ -1350,13 +1418,18 @@ async def get_task_blocks(task_id: str) -> dict[str, Any]:
         directory = task_directory(task_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+    has_notes = (directory / "notes.md").is_file()
     notes_path = directory / "notes.md"
-    if not notes_path.is_file():
+    if not has_notes:
         notes_path = directory / "transcript.md"
     if not notes_path.is_file():
         raise HTTPException(status_code=404, detail="笔记正文不存在")
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = (
+            _read_notes_markdown(directory)
+            if has_notes
+            else notes_path.read_text(encoding="utf-8")
+        )
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
 
@@ -1378,8 +1451,13 @@ async def get_task_blocks(task_id: str) -> dict[str, Any]:
         except (OSError, ValueError, TypeError):
             segments = []
 
-    times = notes_edit.resolve_block_times(blocks, segments)
-    payload = notes_edit.blocks_payload(blocks)
+    scorer, effective_embedding, embedding_fallback = _embedding_scorer(embedding)
+    alignments = notes_edit.align_blocks(blocks, segments, scorer=scorer) if segments else []
+    payload = notes_edit.blocks_payload(blocks, alignments)
+    # 没对齐的行也各给一个参考时间：按所在小节的 [起点-终点] 内插，避免整段显示同一秒
+    estimates = (
+        notes_edit.block_time_estimates(blocks, alignments, segments) if segments else []
+    )
     shot_state = read_shot_state(task_id)
     images_by_block: dict[int, list[dict[str, Any]]] = {}
     for image in shot_state.get("images") or []:
@@ -1388,20 +1466,106 @@ async def get_task_blocks(task_id: str) -> dict[str, Any]:
         except (TypeError, ValueError):
             continue
         images_by_block.setdefault(index, []).append(image)
-    for entry, info in zip(payload, times):
+    # 每块都给一个「该截哪一秒」：笔记自带 [MM:SS] > 与转写分段对齐 > 按小节内插的估计
+    # > 沿用上一块。估计值排在沿用之前，是为了让一整节里没对齐的行不挤在同一秒上。
+    last_seconds: float | None = None
+    for position, entry in enumerate(payload):
         entry["images"] = images_by_block.get(int(entry["index"]), [])
-        seconds = info.get("seconds")
+        seconds = notes_edit.parse_timestamp(blocks[position].text)
+        source = "note" if seconds is not None else None
+        if seconds is None:
+            segment_index = entry.get("segment_index")
+            if isinstance(segment_index, int) and 0 <= segment_index < len(segments):
+                seconds = float(segments[segment_index].start)
+                source = "aligned"
+        if seconds is None and 0 <= position < len(estimates) and estimates[position] is not None:
+            seconds, source = float(estimates[position]), "inherited"
+            entry["segment_fallback"] = round(float(seconds), 1)
+        if seconds is None and last_seconds is not None:
+            seconds, source = last_seconds, "inherited"
         if seconds is not None:
             entry["segment_start"] = round(float(seconds), 1)
-            # note=笔记自带时间戳 / aligned=对上转写 / inherited=沿用上一块
-            entry["time_source"] = info.get("source")
+            # note=笔记自带时间戳 / aligned=对上转写 / inherited=沿用上一块或本节估计
+            entry["time_source"] = source
+            last_seconds = float(seconds)
+        elif 0 <= position < len(estimates) and estimates[position] is not None:
+            entry["segment_fallback"] = round(float(estimates[position]), 1)
     return {
         "task_id": task_id,
         "block_count": len(blocks),
         "segment_count": len(segments),
         # 有没有「能用的时间」才算数：笔记自带时间戳时，没有 transcript.json 也能定位
         "aligned": any(entry.get("segment_start") is not None for entry in payload),
+        "align": notes_edit.align_summary(alignments) if segments else None,
+        "semantic": {**semantic.status(effective_embedding), "requested": embedding, "fallback": embedding_fallback},
         "blocks": payload,
+    }
+
+
+@app.get("/api/task/{task_id}/align_report")
+async def get_task_align_report(task_id: str, embedding: str = Query("light")) -> dict[str, Any]:
+    """对齐明细：每行对到了哪一段、靠字面还是语义命中、分数多少。
+
+    给"命中率自测"用——前端不消费这个接口，测试时直接看表格即可。
+    """
+    try:
+        directory = task_directory(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法任务 ID") from exc
+    notes_path = directory / "notes.md"
+    if not notes_path.is_file():
+        raise HTTPException(status_code=404, detail="笔记正文不存在")
+    try:
+        markdown = _read_notes_markdown(directory)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
+    blocks = notes_edit.parse_blocks(markdown)
+    segments: list[TranscriptSegment] = []
+    transcript_path = directory / "transcript.json"
+    if transcript_path.is_file():
+        try:
+            payload = json.loads(transcript_path.read_text(encoding="utf-8"))
+            segments = [
+                TranscriptSegment(
+                    float(item.get("start") or 0),
+                    float(item.get("end") or 0),
+                    str(item.get("text") or ""),
+                )
+                for item in (payload.get("segments") or [])
+                if isinstance(item, dict)
+            ]
+        except (OSError, ValueError, TypeError):
+            segments = []
+    scorer, effective_embedding, embedding_fallback = _embedding_scorer(embedding)
+    alignments = notes_edit.align_blocks(blocks, segments, scorer=scorer) if segments else []
+    rows: list[dict[str, Any]] = []
+    for block, alignment in zip(blocks, alignments, strict=False):
+        if block.kind in {"heading", "hr"}:
+            continue
+        row: dict[str, Any] = {
+            "index": block.index,
+            "kind": block.kind,
+            "text": notes_edit.match_text(block)[:40],
+            "matched": alignment is not None,
+        }
+        if alignment is not None and 0 <= alignment.segment_index < len(segments):
+            segment = segments[alignment.segment_index]
+            row.update(
+                {
+                    "segment_index": alignment.segment_index,
+                    "start": round(float(segment.start), 1),
+                    "segment_text": str(segment.text)[:60],
+                    "score": alignment.score,
+                    "semantic": alignment.semantic,
+                    "method": alignment.method,
+                }
+            )
+        rows.append(row)
+    return {
+        "task_id": task_id,
+        "align": notes_edit.align_summary(alignments) if segments else None,
+        "semantic": {**semantic.status(effective_embedding), "requested": embedding, "fallback": embedding_fallback},
+        "rows": rows,
     }
 
 
@@ -1416,7 +1580,7 @@ async def get_task_note(task_id: str) -> dict[str, Any]:
     if not notes_path.is_file():
         raise HTTPException(status_code=404, detail="笔记正文不存在")
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(directory)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"读取笔记失败：{exc}") from exc
     return {"task_id": task_id, "markdown": markdown}
@@ -1644,6 +1808,22 @@ async def _ensure_shot_baseline(task_id: str, state: dict[str, Any]) -> dict[str
     return state
 
 
+def _shot_quality_warning(actual_height: int | None, quality: str) -> str | None:
+    """素材源实际高度低于档位要求时才提示「只拿到 XXP」。
+
+    1.5.2 之前这里靠**下载前**探一次 B 站登录态（``bili_login_state``）来预告
+    480P 降级，但那个探测本身会误报（已登录、下载也成功时仍提示登录失效）。
+    改成下载完成后按真实分辨率判断：没降级就一句话都不说，降级了给的是事实。
+    """
+    min_height = SHOT_QUALITY_MIN_HEIGHTS.get(quality, 360)
+    if actual_height is not None and actual_height < min_height:
+        return (
+            f"实际只拿到 {actual_height}P：B 站没有下发更高清晰度"
+            "（720P 需登录，1080P 需大会员）"
+        )
+    return None
+
+
 async def _download_shot_source(
     task_id: str,
     url: str,
@@ -1731,16 +1911,10 @@ async def _download_shot_source(
     duration = await video_processor.media_duration(path)
     signature = await video_processor.timeline_signature(path)
     dimensions = await asyncio.to_thread(video_processor.media_dimensions, path)
-    min_height = SHOT_QUALITY_MIN_HEIGHTS.get(quality, 360)
     actual_height = dimensions[1] if dimensions else None
     # 只有真的没拿到档位要求的清晰度才提示；下载成功时必须清掉旧 warning，
     # 否则登录态那一类过时提示会一直挂在面板上（用户 2026-12-11 反馈）。
-    warning = None
-    if actual_height is not None and actual_height < min_height:
-        warning = (
-            f"实际只拿到 {actual_height}P：B 站没有下发更高清晰度"
-            "（720P 需登录，1080P 需大会员）"
-        )
+    warning = _shot_quality_warning(actual_height, quality)
     state = read_shot_state(task_id)
     state["quality"] = quality
     state["source"].update(
@@ -2013,7 +2187,7 @@ async def _block_start_seconds(task_id: str, block_index: int) -> float | None:
     if not notes_path.is_file():
         return None
     try:
-        blocks = notes_edit.parse_blocks(notes_path.read_text(encoding="utf-8"))
+        blocks = notes_edit.parse_blocks(_read_notes_markdown(directory))
     except OSError:
         return None
     if block_index >= len(blocks):
@@ -2061,7 +2235,7 @@ async def insert_shot(task_id: str, payload: ShotInsertRequest) -> dict[str, Any
     if image_path is None:
         raise HTTPException(status_code=500, detail="取帧失败：视频里没有可解码的画面")
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(notes_path.parent)
         replaced: list[str] = []
         in_place = False
         if payload.replace_file:
@@ -2175,7 +2349,7 @@ async def upload_shot_image(
         name = f"clip_{block_index}_{time.time_ns()}{suffix}"
     (frames_dir / name).write_bytes(data)
     try:
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(notes_path.parent)
         replaced: list[str] = []
         in_place = False
         if target_file:
@@ -2257,7 +2431,7 @@ async def delete_shot(task_id: str, name: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="非法文件名")
     notes_path = task_directory(task_id) / "notes.md"
     if notes_path.is_file():
-        markdown = notes_path.read_text(encoding="utf-8")
+        markdown = _read_notes_markdown(notes_path.parent)
         updated, _count = notes_edit.remove_image(markdown, f"./frames/{name}")
         updated, _count_plain = notes_edit.remove_image(updated, f"frames/{name}")
         notes_path.write_text(updated, encoding="utf-8")
@@ -2626,6 +2800,115 @@ def _missing_key_message(model_type: str, base_url: str | None, resolved: dict[s
     )
 
 
+class EmbeddingDownloadPayload(BaseModel):
+    model: str = "quality"
+
+
+# 句向量高级档下载：同一时间只跑一个，进度按字节上报，前端轮询这个任务
+EMBEDDING_JOB_RETENTION_SECONDS = 600
+embedding_download_jobs: dict[str, dict[str, Any]] = {}
+embedding_download_jobs_lock = threading.Lock()
+embedding_download_guard = threading.Lock()
+
+
+def _public_embedding_job(job: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in job.items() if not key.startswith("_")}
+
+
+def _update_embedding_job(job_id: str, **fields: Any) -> None:
+    with embedding_download_jobs_lock:
+        job = embedding_download_jobs.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _run_embedding_download(job_id: str, model_id: str) -> None:
+    with embedding_download_guard:
+        _update_embedding_job(job_id, state="downloading", message="正在连接下载源…")
+
+        def report(done: int, total: int) -> None:
+            _update_embedding_job(
+                job_id,
+                downloaded=int(done),
+                total=int(total),
+                message=(
+                    f"正在下载 {done // (1024 * 1024)} / {max(total, 1) // (1024 * 1024)} MB"
+                    if total
+                    else f"已下载 {done // (1024 * 1024)} MB"
+                ),
+            )
+
+        try:
+            directory = semantic.download_model(model_id, progress=report)
+            _update_embedding_job(
+                job_id,
+                state="completed",
+                model_dir=str(directory),
+                message="模型已下载完成，重新打开笔记即可生效",
+                finished_at=time.time(),
+            )
+        except Exception as exc:  # pragma: no cover - 网络异常走这里
+            _update_embedding_job(
+                job_id,
+                state="failed",
+                message=f"下载失败：{exc}",
+                finished_at=time.time(),
+            )
+
+
+@app.get("/api/embedding-models")
+async def embedding_models_status(active: str = Query("light")) -> dict[str, Any]:
+    with embedding_download_jobs_lock:
+        jobs = [_public_embedding_job(job) for job in embedding_download_jobs.values()]
+    return {
+        "models": semantic.catalog(),
+        "default": semantic.DEFAULT_MODEL,
+        "gpu": semantic.gpu_available(),
+        "active": active,
+        "status": semantic.status(active),
+        "jobs": jobs,
+    }
+
+
+@app.post("/api/embedding-models/download")
+async def start_embedding_download(payload: EmbeddingDownloadPayload) -> dict[str, Any]:
+    model_id = (payload.model or "").strip()
+    if model_id not in semantic.MODELS or semantic.MODELS[model_id].builtin:
+        raise HTTPException(status_code=400, detail="该模型是内置档，无需下载")
+    if semantic.resolve_model_dir(model_id) is not None:
+        return {"state": "completed", "message": "模型已在本机"}
+    running = [
+        job for job in embedding_download_jobs.values() if job.get("state") == "downloading"
+    ]
+    if running:
+        return {"job_id": running[0]["job_id"], "state": "downloading"}
+    job_id = uuid.uuid4().hex
+    with embedding_download_jobs_lock:
+        embedding_download_jobs[job_id] = {
+            "job_id": job_id,
+            "model": model_id,
+            "state": "queued",
+            "downloaded": 0,
+            "total": 0,
+            "message": "排队中",
+            "started_at": time.time(),
+        }
+    thread = threading.Thread(
+        target=_run_embedding_download, args=(job_id, model_id), daemon=True
+    )
+    thread.start()
+    return {"job_id": job_id, "state": "queued"}
+
+
+@app.get("/api/embedding-models/download/{job_id}")
+async def embedding_download_status(job_id: str) -> dict[str, Any]:
+    with embedding_download_jobs_lock:
+        job = embedding_download_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="下载任务不存在")
+        return _public_embedding_job(job)
+
+
 @app.get("/api/llm-keys")
 async def get_llm_keys(base_url: str = "", provider: str = "") -> dict[str, Any]:
     """列出本机保存的接口 Key（只有掩码）；带 base_url 时顺带回答"这个地址存了没有"。"""
@@ -2879,8 +3162,10 @@ async def health_check() -> dict[str, Any]:
             "yt_dlp": importlib.util.find_spec("yt_dlp") is not None,
             "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,
             "openai": importlib.util.find_spec("openai") is not None,
-            # MCP 的 SSE 端点是否真的挂上了（缺 mcp 依赖时前端要说"不通"而不是给个死地址）
+            # MCP 的两条 HTTP 传输是否真的挂上了（缺 mcp 依赖时前端要说"不通"而不是给个死地址）
+            # mcp_sse 是 1.4.1 起的旧字段，前端与老客户端还在读，不要删
             "mcp_sse": MCP_SSE_ENABLED,
+            "mcp_streamable": MCP_STREAMABLE_ENABLED,
         },
     }
 
@@ -3268,6 +3553,8 @@ async def get_image(task_id: str, filename: str) -> FileResponse:
 async def download_summary_markdown(
     task_id: str,
     format: Literal["markdown", "docx"] = "markdown",
+    style: Literal["note", "gongwen"] = "note",
+    toc: bool = False,
 ) -> Response:
     task = tasks.get(task_id)
     if not task:
@@ -3297,7 +3584,7 @@ async def download_summary_markdown(
             from .docx_export import markdown_to_docx
 
             content = await asyncio.to_thread(
-                markdown_to_docx, note_text, task_dir, str(title)
+                markdown_to_docx, note_text, task_dir, str(title), style, toc
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"生成 Word 文档失败：{exc}")
@@ -3977,13 +4264,6 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
         screenshot_interval = request._effective_screenshot_interval()
         shot_state = read_shot_state(task_id)
         shot_state["mode"] = screenshot_mode
-        if screenshot_mode in {"interval", "locate"} and source_kind == VideoSource.BILIBILI and not is_local:
-            # 未登录时平台只下发 480P，高档位会静默降级——提前探测一次，把提示挂到面板和日志上
-            _, login_warning = await asyncio.to_thread(
-                video_processor.bili_login_state, bili_cookie
-            )
-        else:
-            login_warning = ""
         if screenshot_mode == "locate" and not is_local:
             # 定位档：生成时登记来源并立即在后台自动下载所选清晰度的素材源，
             # 面板显示下载进度，就绪后即可点正文块插图（用户 2026-12-11 要求自动下载）。
@@ -4001,8 +4281,6 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 error=None,
                 downloaded=False,
             )
-            if login_warning:
-                shot_state["source"]["warning"] = login_warning
             if expected_duration:
                 shot_state.setdefault("baseline_duration", round(expected_duration, 1))
             write_shot_state(task_id, shot_state)
@@ -4050,18 +4328,24 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 video_processor.media_dimensions, video_path
             )
             shot_state["quality"] = request.screenshot_quality
+            actual_height = dimensions[1] if dimensions else None
             shot_state["source"].update(
                 kind=source_kind,
                 url=None if is_local else (source_url or None),
                 path=video_path.name,
                 duration=round(duration_value, 1),
                 width=dimensions[0] if dimensions else None,
-                height=dimensions[1] if dimensions else None,
+                height=actual_height,
                 ready=True,
                 progress=100,
                 error=None,
                 downloaded=True,
-                warning=login_warning or None,
+                # 本地文件没有「B 站只下发 480P」这回事；链接源按实际分辨率判断降级
+                warning=(
+                    None
+                    if is_local
+                    else _shot_quality_warning(actual_height, request.screenshot_quality)
+                ),
             )
             if signature:
                 shot_state["timeline_signature"] = signature
@@ -4693,14 +4977,57 @@ def restore_tasks_from_workspace() -> None:
 restore_tasks_from_workspace()
 
 
-# MCP 端点：SSE 传输（/mcp/sse，供 Cherry Studio 等 MCP 客户端接入）
+class ExactPathMount(BaseRoute):
+    """把精确路径上的请求原样交给一个子 ASGI 应用，不做前缀匹配。
+
+    `/mcp` 下同时挂两套 MCP 传输：Streamable HTTP 占 `/mcp` 本身，旧 SSE 占
+    `/mcp/sse`。Starlette 的 `Mount` 是前缀匹配，且子应用回了 404 之后**不会回落到
+    下一条路由**——谁先挂上去谁就吃掉 `/mcp` 下的所有路径。所以 Streamable 这条只认
+    精确路径（`/mcp` 与 `/mcp/`），其余路径照旧交给 `Mount("/mcp", sse_app)`。
+
+    `inner_path` 是把 scope 里的 path 改成子应用认的那条：FastMCP 的 Streamable 子应用
+    内部路由仍是 `/mcp`（`streamable_http_path` 默认值），而 `/mcp/` 这条带尾斜杠的
+    请求不改写就会撞上子应用的重定向，POST 被 307 掉。
+    """
+
+    def __init__(self, path: str, app: Any, inner_path: str) -> None:
+        self.path = path
+        self.app = app
+        self.inner_path = inner_path
+
+    def matches(self, scope: Any) -> tuple[Any, dict[str, Any]]:
+        if scope["type"] != "http":
+            return Match.NONE, {}
+        if scope["path"] not in {self.path, f"{self.path}/"}:
+            return Match.NONE, {}
+        return Match.FULL, {"path": self.inner_path}
+
+    async def handle(self, scope: Any, receive: Any, send: Any) -> None:
+        await self.app(scope, receive, send)
+
+
+# MCP 端点：三种传输并存（stdio 见 backend/mcp_server.py 的 main()）
+# - Streamable HTTP 挂 /mcp：MCP 2025-03-26 起的标准远程传输，新客户端只认它
+# - SSE 挂 /mcp/sse：旧传输（协议里已降级为 legacy），留给 Cherry Studio 等老客户端
 MCP_SSE_ENABLED = False
+MCP_STREAMABLE_ENABLED = False
 try:
-    from .mcp_server import use_in_process_backend, mcp as mcp_app
+    from .mcp_server import (
+        build_streamable_app,
+        mcp as mcp_app,
+        streamable_session_manager,
+        use_in_process_backend,
+    )
     # 同进程调用端点函数：HTTP 自调会被 SSE 长连接阻塞（自调死锁）
     use_in_process_backend()
+    # 顺序有意义：Mount 是前缀匹配，`/mcp/` 会先被它吃掉（精确的 `/mcp` 只是
+    # 部分匹配，会落到后面那条），所以精确路径这条必须先挂。
+    # 子应用的 lifespan 不会被 Mount 执行，manager 交出去给 app_lifespan 启动
+    app.router.routes.append(ExactPathMount("/mcp", build_streamable_app(), "/mcp"))
     app.mount("/mcp", mcp_app.sse_app())
     MCP_SSE_ENABLED = True
+    MCP_STREAMABLE_MANAGER = streamable_session_manager()
+    MCP_STREAMABLE_ENABLED = True
 except ImportError:
     # mcp 依赖未安装时跳过，不影响主服务
     pass

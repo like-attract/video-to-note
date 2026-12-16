@@ -126,15 +126,16 @@ def test_health_and_frontend_are_served() -> None:
     client = TestClient(main.app)
     health = client.get("/api/health")
     assert health.status_code == 200
-    assert health.json()["version"] == "1.5.0"
     assert health.json()["version"] == launcher.VERSION
     assert health.json()["service"] == "VideoToNo"
     assert health.json()["mode"] == "dev"  # 测试进程非打包；打包版应报 portable
-    # 前端 MCP 卡片靠这个字段决定"给地址"还是"说本机没装依赖"
+    # 前端 MCP 卡片靠这两个字段决定"给哪个地址"和"说本机没装依赖"
     assert health.json()["dependencies"]["mcp_sse"] is True
+    assert health.json()["dependencies"]["mcp_streamable"] is True
     page = client.get("/")
     assert page.status_code == 200
     assert "VideoToNo" in page.text
+    assert 'id="mcpStreamableUrl"' in page.text
     assert 'id="mcpSseUrl"' in page.text
     assert 'id="mcpStatusChip" class="mcp-chip" type="button" hidden' in page.text
     assert 'id="mcpHint" class="hint-bar info" hidden' in page.text
@@ -3646,3 +3647,137 @@ async def test_online_transcription_says_so_when_no_key_is_available(
             tmp_path / "audio.m4a", main.AsrConfig(provider="openai"), None
         )
     assert "API Key" in str(error.value)
+
+
+def test_legacy_list_image_note_is_migrated_on_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1.5.1 及以前在列表项下插的图是 4 空格缩进续行，读笔记时要迁成独立图片块。
+
+    PR #8 定义了 normalize_list_images 却没接到任何入口——更新说明承诺的
+    「历史笔记自动迁移、备份 notes.md.bak-1.5.1」必须真的发生。
+    """
+    task_id = "legacy-list-image"
+    task_dir = tmp_path / task_id
+    task_dir.mkdir(parents=True)
+    original = (
+        "# 列表插图\n\n"
+        "- 第一条要点\n"
+        "    ![截图](./frames/shot_1s.jpg)\n\n"
+        "正文收尾\n"
+    )
+    (task_dir / "notes.md").write_text(original, encoding="utf-8")
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+
+    client = TestClient(main.app)
+    first = client.get(f"/api/task/{task_id}/note")
+    assert first.status_code == 200
+    markdown = first.json()["markdown"]
+    # 图片独立成块：不再带缩进，前后有空行
+    assert "\n![截图](./frames/shot_1s.jpg)\n" in markdown
+    assert "    ![截图]" not in markdown
+    # 原文件备份为 notes.md.bak-1.5.1，且盘上的笔记已更新
+    backup = task_dir / "notes.md.bak-1.5.1"
+    assert backup.is_file()
+    assert backup.read_text(encoding="utf-8") == original
+    assert (task_dir / "notes.md").read_text(encoding="utf-8") == markdown
+
+    # 再读一次：幂等，备份不被覆盖
+    second = client.get(f"/api/task/{task_id}/note")
+    assert second.json()["markdown"] == markdown
+    assert backup.read_text(encoding="utf-8") == original
+
+
+def test_note_without_list_images_is_not_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有要搬的图就一个字节都不动，也不产生备份文件。"""
+    task_id = "plain-note"
+    task_dir = tmp_path / task_id
+    task_dir.mkdir(parents=True)
+    original = "# 普通笔记\n\n- 列表项\n\n![截图](./frames/shot_1s.jpg)\n"
+    (task_dir / "notes.md").write_text(original, encoding="utf-8")
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+
+    response = TestClient(main.app).get(f"/api/task/{task_id}/note")
+
+    assert response.status_code == 200
+    assert response.json()["markdown"] == original
+    assert (task_dir / "notes.md").read_text(encoding="utf-8") == original
+    assert not (task_dir / "notes.md.bak-1.5.1").exists()
+
+
+def test_shot_quality_warning_only_fires_when_really_degraded() -> None:
+    """480P 提示改成按实际分辨率判断后：没降级不提示，降级了说事实。"""
+    assert main._shot_quality_warning(1080, "sharp") is None
+    assert main._shot_quality_warning(720, "readable") is None
+    assert main._shot_quality_warning(None, "sharp") is None
+    degraded = main._shot_quality_warning(480, "sharp")
+    assert degraded is not None and "480P" in degraded
+
+
+def test_legacy_list_image_note_is_migrated_on_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1.5.1 及以前在列表项下插的图是 4 空格缩进续行，读笔记时要迁成独立图片块。
+
+    PR #8 定义了 normalize_list_images 却没接到任何入口——更新说明承诺的
+    「历史笔记自动迁移、备份 notes.md.bak-1.5.1」必须真的发生。
+    """
+    task_id = "legacy-list-image"
+    task_dir = tmp_path / task_id
+    task_dir.mkdir(parents=True)
+    original = (
+        "# 列表插图\n\n"
+        "- 第一条要点\n"
+        "    ![截图](./frames/shot_1s.jpg)\n\n"
+        "正文收尾\n"
+    )
+    (task_dir / "notes.md").write_text(original, encoding="utf-8")
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+
+    client = TestClient(main.app)
+    first = client.get(f"/api/task/{task_id}/note")
+    assert first.status_code == 200
+    markdown = first.json()["markdown"]
+    # 图片独立成块：不再带缩进，前后有空行
+    assert "\n![截图](./frames/shot_1s.jpg)\n" in markdown
+    assert "    ![截图]" not in markdown
+    # 原文件备份为 notes.md.bak-1.5.1，且盘上的笔记已更新
+    backup = task_dir / "notes.md.bak-1.5.1"
+    assert backup.is_file()
+    assert backup.read_text(encoding="utf-8") == original
+    assert (task_dir / "notes.md").read_text(encoding="utf-8") == markdown
+
+    # 再读一次：幂等，备份不被覆盖
+    second = client.get(f"/api/task/{task_id}/note")
+    assert second.json()["markdown"] == markdown
+    assert backup.read_text(encoding="utf-8") == original
+
+
+def test_note_without_list_images_is_not_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有要搬的图就一个字节都不动，也不产生备份文件。"""
+    task_id = "plain-note"
+    task_dir = tmp_path / task_id
+    task_dir.mkdir(parents=True)
+    original = "# 普通笔记\n\n- 列表项\n\n![截图](./frames/shot_1s.jpg)\n"
+    (task_dir / "notes.md").write_text(original, encoding="utf-8")
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
+
+    response = TestClient(main.app).get(f"/api/task/{task_id}/note")
+
+    assert response.status_code == 200
+    assert response.json()["markdown"] == original
+    assert (task_dir / "notes.md").read_text(encoding="utf-8") == original
+    assert not (task_dir / "notes.md.bak-1.5.1").exists()
+
+
+def test_shot_quality_warning_only_fires_when_really_degraded() -> None:
+    """480P 提示改成按实际分辨率判断后：没降级不提示，降级了说事实。"""
+    assert main._shot_quality_warning(1080, "sharp") is None
+    assert main._shot_quality_warning(720, "readable") is None
+    assert main._shot_quality_warning(None, "sharp") is None
+    degraded = main._shot_quality_warning(480, "sharp")
+    assert degraded is not None and "480P" in degraded

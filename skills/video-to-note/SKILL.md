@@ -7,6 +7,23 @@ description: Generate structured, timestamped Markdown notes from videos (Bilibi
 
 通过本机运行的 VideoToNo 服务，把视频变成带时间轴的 Markdown 笔记：优先读取平台字幕（B 站 AI 字幕深度适配，支持多分 P 合并），没有字幕时用本地 faster-whisper 离线转写，最后由已配置的大模型生成笔记。
 
+## 先分清：用这个 Skill，还是用 MCP
+
+VideoToNo 给 agent 开了两条口子，**背后是同一套本机服务、同一份任务状态**，区别只在"谁来调"：
+
+| 宿主是…… | 走哪条 | 为什么 |
+|---|---|---|
+| 支持 MCP 的客户端（WorkBuddy、DSH、新版 Codex、Claude Code、Cherry Studio 等） | **MCP** | 工具直接出现在工具列表里，结构化返回，不用走 shell |
+| 只能跑命令 / 读 `SKILL.md` 的 agent，或客户端压根不支持 MCP | **本 Skill** | 不依赖 `mcp` 依赖与任何 MCP 传输协议，有 Python 能跑脚本就行 |
+
+MCP 的地址（v1.5.1 起同端口两种传输，工具完全相同）：
+
+- 新客户端用 **Streamable HTTP**：`http://127.0.0.1:8000/mcp`（DSH、新版 Codex、Claude Code 只认它和 stdio）
+- 老客户端（只认 SSE）用：`http://127.0.0.1:8000/mcp/sse`
+- 用户问"地址填什么"：让他在 VideoToNo 侧栏「让 agent 接入（MCP）」卡片里点复制，别让他手打端口。
+
+**本 Skill 不受 MCP 传输协议变化影响**：脚本只对本机 HTTP 接口说话。MCP 连不上（客户端只支持 stdio、或没装 `mcp` 依赖）时，这条路照样能跑——所以两者是兜底关系，不是二选一。
+
 ## 先选路线
 
 | 你要什么 | 走哪条 | 需要 API Key |
@@ -72,6 +89,8 @@ python "<本技能目录>/scripts/video_note.py" "<视频链接或本地文件�
 - 本地文件上传上限 2GB；大视频（默认 ≥300MB）未要求截图时服务端会自动只保留音频。
 
 ## 手动走 API（需要自定义流程时）
+
+> 宿主没有 Python、脚本跑不起来时也走这一节：只要能发 HTTP（curl / PowerShell / 任意语言）就能完成全流程，不需要 MCP。
 
 1. 健康检查：`GET /api/health`
 2. 提交任务：

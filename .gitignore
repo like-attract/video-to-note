@@ -49,3 +49,6 @@ Thumbs.db
 # ZCode 的索引排除清单（本机工具配置，勿提交）
 /.zcodeignore
 .workbuddy-ai
+
+# 打包时由 scripts/fetch_embedding_model.py 下载的内置句向量模型（24MB，不入库）
+/models/

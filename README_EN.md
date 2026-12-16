@@ -2,7 +2,7 @@
   <img src="sources/icon.png" width="96" alt="VideoToNo icon">
 </p>
 
-<h1 align="center">VideoToNo v1.5.0</h1>
+<h1 align="center">VideoToNo v1.5.2</h1>
 
 <p align="center"><em>Turn videos into Markdown notes you can revisit</em></p>
 
@@ -18,16 +18,18 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 > 🤖 **Agent Skill available**: copy the `skills/video-to-note/` directory from this repo into your agent's skills directory (WorkBuddy uses `~/.workbuddy-ai/skills/`; Claude Code and pi follow their own conventions) and agents like WorkBuddy, Claude Code or pi can generate video notes from a single sentence. **The Skill is only a remote control — VideoToNo itself must exist on the machine first** (the portable exe is enough; no need to launch it). WorkBuddy can also attach to the local MCP server directly — see the **MCP / AI clients** and **Agent Skill** sections below. See `skills/video-to-note/SKILL.md` for details.
 
-## 🆕 What's New (v1.4.8 → v1.5.0)
+## 🆕 What's New (v1.5.0 → v1.5.2)
 
-- **Screenshots you can aim at the note**: choose "locate" when starting a task, then hover any line of the finished note to grab the frame that line is talking about — nudge the timestamp with `−`/`+`, or paste a Win+Shift+S capture straight in. Pick 360p / 720p / 1080p, and a source panel under the result lets you re-download at another quality, upload a local video, pause and resume, or clean old previews. The old interval mode is still there.
-- **Online speech recognition**: the recognition settings can use a third-party service (OpenAI-compatible, Alibaba Cloud, Tencent Cloud) for transcription, so no local model download is required.
-- **Word export looks like a real document**: A4 pages, tighter line and paragraph spacing, a left rule on quotes, shaded table headers that repeat across pages, and code blocks whose Chinese no longer falls back to another font. The uneven heading font issue is fixed too.
-- **Easier to live with**: the left config sidebar collapses completely so the note gets the full width, and recent tasks can be selected and cleaned up in bulk (running tasks are skipped).
+- **New AI clients can attach to MCP again**: DSH, recent Codex builds and Claude Code only speak Streamable HTTP, while we only served the legacy SSE endpoint. Both are now served on the same port — `http://127.0.0.1:8000/mcp` (Streamable HTTP) and the old `http://127.0.0.1:8000/mcp/sse` — and the sidebar "Connect an agent (MCP)" card was updated to match.
+- **Every line finds its timestamp**: alignment no longer scores a single caption line at a time — it scores a window of adjacent lines together, so a sentence the platform split into several short captions still lands on the right moment. Paraphrased lines are rescued by local sentence-embedding alignment (bge-small built in, bge-base downloadable). Lines that still miss are interpolated inside their section instead of sharing one timestamp for the whole note, and the UI dims those values.
+- **Word export looks like a real document**: a new "official document" style follows GB/T 9704 (margins, 16 pt FangSong body at fixed 28 pt line spacing, 22 pt title, four heading number levels, optional table of contents, page numbers starting from the body). Formulas in the note (inline and block) are no longer exported as raw text — they become native Word equations that you can edit with Word's own equation editor (Alt+=), with no MathType needed.
+- **Screenshots under list items get their own block**: an image under a list item is no longer folded into that item (which attached the screenshot to the wrong line); existing notes are migrated with a backup of the original file, and the hover actions replace or delete it.
 - A handful of smaller fixes.
 
 <details>
-<summary>Previous releases (v1.4.8 and earlier)</summary>
+<summary>Previous releases (v1.5.0 and earlier)</summary>
+
+- **v1.5.0**: three screenshot modes (locate / interval) plus the screenshot-source panel; online speech recognition (OpenAI-compatible, Alibaba Cloud, Tencent Cloud); A4 Word layout with shaded repeating table headers and a rule on quotes; collapsible sidebar and bulk cleanup of recent tasks.
 
 - **v1.4.8**: live transcription progress for `paraformer-zh`; repetitive gibberish in long audio is caught and re-run with paraformer; videos over 20 minutes suggest a better model; detailed-note tail patching and a higher output budget.
 
@@ -71,7 +73,7 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 ## 🚀 Portable build (recommended)
 
-No Python or development setup is required. Download `VideoToNo-1.5.0-portable.exe` from the [latest Release](https://github.com/like-attract/video-to-note/releases/latest):
+No Python or development setup is required. Download `VideoToNo-1.5.2-portable.exe` from the [latest Release](https://github.com/like-attract/video-to-note/releases/latest):
 
 1. Download and double-click the exe;
 2. Wait for the local page to open in your browser;
@@ -208,15 +210,19 @@ Edit `C:\Users\<you>\.workbuddy-ai\mcp.json` (older builds may use `C:\Users\<yo
 {
   "mcpServers": {
     "video-to-note": {
-      "type": "sse",
-      "url": "http://127.0.0.1:8000/mcp/sse",
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp",
       "description": "VideoToNo local video-notes service"
     }
   }
 }
 ```
 
+`http` means **Streamable HTTP**, the standard remote transport since MCP 2025-03-26 — DSH, recent Codex builds and Claude Code only implement it (plus stdio). Clients spell the `type` field differently (`http` / `streamableHttp` / omit it and let the client decide), so try another spelling if the connection is refused.
+
 After saving, open WorkBuddy's **Connectors** page: `video-to-note` shows up under the custom-connector entry in the top-right corner, and you must click **Trust** once before it actually loads. Then ask "use video-to-note to transcribe this video". If the port is not 8000, use the real one — the in-app **Connect an agent (MCP)** card's **Copy JSON config** button generates exactly this block (minus `description`).
+
+> Older clients that do not support Streamable HTTP keep using `"type": "sse"` with `http://127.0.0.1:8000/mcp/sse`. Both addresses are served at the same time with the same tools.
 
 > MCP talks to a service that is **already running**, so start VideoToNo first for this route; the Skill route starts it for you. Either way tasks run on this machine and land in the same `workspace/`.
 
@@ -225,7 +231,7 @@ WorkBuddy brings its own model, so the easiest pattern is the one above: let it 
 ### Cherry Studio (alternative; no local Python needed)
 
 1. Start VideoToNo, then open Cherry Studio **Settings → MCP Servers → Add**;
-2. Choose **Server-Sent Events (SSE)** and enter:
+2. Recent builds: choose **Streamable HTTP** and enter `http://127.0.0.1:8000/mcp`. Builds that only offer SSE: choose **Server-Sent Events (SSE)** and enter:
 
 ```text
 http://127.0.0.1:8000/mcp/sse
@@ -270,6 +276,8 @@ The MCP server automatically scans ports 8000–8019 to locate a running VideoTo
 <summary>🧩 Agent Skill (advanced)</summary>
 
 Besides MCP, VideoToNo also ships an **Agent Skill** (`skills/video-to-note/`) for skill-capable agents such as WorkBuddy, Claude Code and pi: the agent reads `SKILL.md`, then drives the bundled script through the full flow — submit a task, stream progress, and fetch the finished note. **If the local service isn't running, the script starts it in the background** (no window, no tray icon, exits on its own after 15 idle minutes); you only tell the agent where the portable exe lives, once. Tasks still run through the local backend, same as MCP.
+
+> Which one to pick: use MCP when your client supports it (tools show up in the tool list); use the Skill when the agent only has a shell or the client has no MCP support. The Skill only talks HTTP to the local service, so it is **unaffected by MCP transport changes** and keeps working even when MCP cannot connect.
 
 ### Install
 

@@ -10,7 +10,7 @@
     <title>VideoToNo - 本地视频笔记</title>
     <link rel="icon" href="/favicon.ico">
     <script src="theme-bootstrap.js"></script>
-    <link rel="stylesheet" href="style.css?v=20261214-1">
+    <link rel="stylesheet" href="style.css?v=20261215-1">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
     <script src="vendor/marked-18.0.9.umd.js"></script>
     <script src="vendor/dompurify-3.4.13.min.js"></script>
@@ -23,7 +23,7 @@
         <div class="brand">
             <img class="brand-mark" src="/icon.png" alt="" aria-hidden="true" width="40" height="40">
             <div class="brand-text">
-                <h1>VideoToNo <span id="appVersion" class="app-version">v1.5.0</span></h1>
+                <h1>VideoToNo <span id="appVersion" class="app-version">v1.5.2</span></h1>
                 <p>个人本地视频笔记工具</p>
             </div>
             <button id="sidebarToggleBtn" class="sidebar-toggle" type="button" aria-expanded="true" title="收起配置栏">
@@ -135,6 +135,18 @@
                     <input type="checkbox" id="useGpu">
                     <span>启用 NVIDIA GPU 加速</span>
                 </label>
+                <label class="field">
+                    <span>句向量模型（截图对齐）</span>
+                    <select id="embeddingModel">
+                        <option value="light" selected>轻量 · bge-small（内置）</option>
+                        <option value="quality">高级 · bge-base</option>
+                    </select>
+                </label>
+                <div class="manual-model-row" id="embeddingDownloadRow" hidden>
+                    <button id="embeddingDownloadBtn" class="button ghost compact-button" type="button">下载高级模型</button>
+                    <small id="embeddingDownloadHint">下载完成后自动生效；没装时回退轻量档，不影响出笔记</small>
+                </div>
+                <small class="field-hint">句向量只在本机跑（不调模型、不花 token），用来把笔记行对到原话；GPU 加速只作用于 Whisper。</small>
             </div>
             <div id="onlineAsrFields" hidden>
                 <label class="field">
@@ -210,15 +222,22 @@
 
         <details id="mcpSection" class="config-section mcp-section collapsible-section">
             <summary>让 agent 接入（MCP）</summary>
-            <p class="section-note">本程序内置 MCP 服务器：在 WorkBuddy、Cherry Studio、Codex 这类客户端里填下面的地址，就能让你的 agent 直接把视频转成字幕稿或笔记。任务仍在这台机器上跑，请先让本程序开着。</p>
+            <p class="section-note">本程序内置 MCP 服务器：在 WorkBuddy、DSH、Codex、Cherry Studio 这类客户端里填下面的地址，就能让你的 agent 直接把视频转成字幕稿或笔记。任务仍在这台机器上跑，请先让本程序开着。</p>
             <div class="mcp-row">
-                <code id="mcpSseUrl">http://127.0.0.1:8000/mcp/sse</code>
+                <code id="mcpStreamableUrl">http://127.0.0.1:8000/mcp</code>
                 <button id="copyMcpUrlBtn" class="button ghost compact-button" type="button">复制地址</button>
             </div>
+            <p class="mcp-note">上面这条是 <strong>Streamable HTTP</strong>（MCP 2025-03-26 起的标准传输）：DSH、新版 Codex、Claude Code 这类客户端只支持它和 stdio，<strong>优先用这条</strong>。</p>
             <div class="mcp-row">
                 <button id="copyMcpConfigBtn" class="button ghost compact-button" type="button">复制 JSON 配置</button>
-                <small>WorkBuddy：粘进 <code>%USERPROFILE%\.workbuddy-ai\mcp.json</code>，保存后到「连接器 → 自定义连接器」点一次「信任」。Cherry Studio：设置 → MCP 服务器 → 添加 → 从 JSON 导入。</small>
+                <small>WorkBuddy：粘进 <code>%USERPROFILE%\.workbuddy-ai\mcp.json</code>，保存后到「连接器 → 自定义连接器」点一次「信任」。Cherry Studio：设置 → MCP 服务器 → 添加 → 从 JSON 导入。<code>type</code> 字段各家叫法不同（<code>http</code> / <code>streamableHttp</code>），客户端不认就换一个写法。</small>
             </div>
+            <div class="mcp-row">
+                <code id="mcpSseUrl">http://127.0.0.1:8000/mcp/sse</code>
+                <button id="copyMcpSseUrlBtn" class="button ghost compact-button" type="button">复制</button>
+                <button id="copyMcpSseConfigBtn" class="button ghost compact-button" type="button">复制 SSE 配置</button>
+            </div>
+            <p class="mcp-note">上面这条是<strong>旧 SSE 传输</strong>（协议里已降级为 legacy），只为 Cherry Studio 这类还没换协议的客户端保留；新客户端连它多半会直接报连不上。</p>
             <p class="mcp-note">可以跟 agent 说「先把这个视频转成带时间轴的文字稿」——它走 <code>transcribe_video</code> + <code>get_transcript</code>，<strong>本机不需要配 API Key</strong>，整理成什么样由客户端的模型决定；要一份现成成品笔记才用 <code>summarize_video</code>（需要 Key）。</p>
             <p class="mcp-note">只支持 stdio 的客户端可以跑 <code>python -m backend.mcp_server</code>，它会自动找 8000–8019 上已经开着的本服务。</p>
             <p class="mcp-note">服务只监听 <code>127.0.0.1</code>，局域网连不进来；Key 和 B 站凭据只留在本机（Windows 用系统 DPAPI 加密）。</p>
@@ -438,6 +457,7 @@
                     <select id="formatSelect">
                         <option value="markdown">Markdown 文件</option>
                         <option value="docx">Word 文档 (.docx)</option>
+                        <option value="docx-gongwen">Word 文档（公文样式）</option>
                         <option value="srt">字幕 (.srt)</option>
                         <option value="html">HTML</option>
                         <option value="json">JSON</option>
@@ -555,7 +575,7 @@
 </div>
 
 <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-<script src="script.js?v=20261213-3"></script>
+<script src="script.js?v=20261215-1"></script>
 </body>
 </html>
 

@@ -1,9 +1,11 @@
 """VideoToNo MCP Server：把「视频链接 → Markdown 笔记」能力暴露为 MCP 工具。
 
-接入方式（两种传输，工具完全相同）：
+接入方式（三种传输，工具完全相同）：
 - stdio：`python -m backend.mcp_server`，供 Codex CLI、Cherry Studio 等以本地命令方式接入；
-- SSE：挂载在 FastAPI 的 `/mcp/sse`（见 main.py），Cherry Studio 以远程 URL 方式接入，
-  无需本机 Python 环境（便携版 exe 用户推荐此方式）。
+- Streamable HTTP：挂载在 FastAPI 的 `/mcp`（见 main.py），**MCP 2025-03-26 起的标准远程
+  传输**，DSH / 新版 Codex / Claude Code 这类新客户端只实现它和 stdio，走这条；
+- SSE：挂载在 `/mcp/sse`，旧传输（协议里已降级为 legacy），只为 Cherry Studio 等
+  老客户端留着——新客户端普遍连 `SSEClientTransport` 都不再 import。
 
 任务实际由本地后端进程执行，MCP 只是访问通道，因此从 UI、Cherry Studio 还是 Codex
 提交，看到的都是同一份任务状态；Whisper 模型缓存、任务目录等全部复用本机资源。
@@ -26,6 +28,7 @@ from typing import Any
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 # mcp SDK 的 FastMCP Settings 模型里 lifespan 字段带泛型前向引用，
 # pydantic-settings 每次启动都会打印 IncompleteFieldDefinitionWarning。
@@ -39,6 +42,20 @@ HTTP_TIMEOUT = httpx.Timeout(20.0)
 
 mcp = FastMCP(
     "VideoToNo",
+    # SDK 只在 host 是本机回环时才自动开 DNS rebinding 保护，且允许的主机写成
+    # "127.0.0.1:*"（必须带端口）。本服务只监听回环，保护该开——但不能因为客户端
+    # 把 Host 写成不带端口的形式就 421，所以两种写法都列进去。
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[
+            "127.0.0.1:*",
+            "localhost:*",
+            "[::1]:*",
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+        ],
+    ),
     instructions=(
         "VideoToNo 本地视频处理服务：输入 B 站 / YouTube 等视频链接，可拿到带时间轴的转录或成品笔记。\n"
         "**先选路线**：如果你（宿主 agent）本身就有可用的模型，优先用 transcribe_video 提交 + "
@@ -231,6 +248,22 @@ def use_in_process_backend() -> None:
     """SSE 挂载模式：由 main.py 调用，直接使用同进程端点函数。"""
     global _backend
     _backend = InProcessBackend()
+
+
+def build_streamable_app() -> Any:
+    """构造 Streamable HTTP 子应用（`/mcp`，MCP 2025-03-26 起的标准远程传输）。
+
+    返回的 Starlette 应用把 lifespan 写成 `session_manager.run()`，但 Starlette 的
+    Mount 与 FastAPI 都不会执行被挂载子应用的 lifespan——真挂上去以后每个请求都会以
+    "Task group is not initialized" 失败。所以这里只负责造应用，session manager 交给
+    `streamable_session_manager()` 取出去，由主应用的 lifespan 启动（见 main.py）。
+    """
+    return mcp.streamable_http_app()
+
+
+def streamable_session_manager() -> Any:
+    """Streamable HTTP 的会话管理器。必须在 `build_streamable_app()` 之后调用。"""
+    return mcp.session_manager
 
 
 def _get_backend() -> BackendClient | InProcessBackend:

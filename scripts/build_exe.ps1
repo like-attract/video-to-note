@@ -1,6 +1,7 @@
 ﻿param(
     [string]$Python = "",
-    [switch]$SkipInstall
+    [switch]$SkipInstall,
+    [switch]$SkipModelFetch
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,6 +36,16 @@ if (-not $SkipInstall) {
     & $Python -m pip install --quiet pyinstaller
     if ($LASTEXITCODE -ne 0) { throw "pyinstaller 安装失败" }
 }
+
+# 内置句向量模型（bge-small-zh-v1.5，24MB）不入库，打包前拉一次放进 models/。
+# 缺了它 semantic.available() 会是 False，对齐静默退回字面相似度，而界面上仍写着
+# 「内置」——所以这一步失败必须让构建红掉，不能发出缺模型的包。
+if (-not $SkipModelFetch) {
+    & $Python (Join-Path $projectRoot "scripts\fetch_embedding_model.py")
+    if ($LASTEXITCODE -ne 0) { throw "内置句向量模型下载失败（离线构建可先备好 models\ 再带 -SkipModelFetch）" }
+}
+& $Python (Join-Path $projectRoot "scripts\fetch_embedding_model.py") --check
+if ($LASTEXITCODE -ne 0) { throw "缺少内置句向量模型：models\bge-small-zh-v1.5" }
 
 Set-Location -LiteralPath $projectRoot
 
@@ -102,6 +113,13 @@ $pyiArgs += @(
     "--collect-data", "faster_whisper",
     "--collect-data", "docx",
     "--collect-all", "sherpa_onnx",
+    # 句向量语义对齐：onnxruntime 的 DLL/capi 与 tokenizers 的 Rust 扩展都要整包收，
+    # 模型目录由 scripts\fetch_embedding_model.py 准备（semantic.py 在 _MEI/models 下找它）
+    "--collect-all", "onnxruntime",
+    "--collect-all", "tokenizers",
+    # latex2mathml 运行时读包内的 unimathsymbols.txt（os.path.realpath(__file__) 定位）
+    "--collect-data", "latex2mathml",
+    "--add-data", "models/bge-small-zh-v1.5;models/bge-small-zh-v1.5",
     "--collect-submodules", "mcp.server",
     "--collect-data", "mcp",
     "--version-file", "scripts\version_info.txt",
