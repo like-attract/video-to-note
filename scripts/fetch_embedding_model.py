@@ -52,6 +52,20 @@ def _download(url: str, target: Path) -> None:
     part.replace(target)
 
 
+def _force_utf8_stdio() -> None:
+    """Windows 控制台/CI 捕获时 stdout 可能是 cp1252，打印中文会抛 UnicodeEncodeError。
+
+    GitHub Actions 的 Windows runner 上就踩过：成功下载后的进度 print 抛出编码错，
+    又被外层 except 当成「镜像不通」，两个镜像试完报下载失败。统一改成 UTF-8 输出，
+    真的编码不了就替换成 ?，绝不让日志打印把构建弄挂。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def ensure_model(target_root: Path) -> Path:
     model = semantic.spec(MODEL_ID)
     dest = target_root / model.dirname
@@ -63,10 +77,11 @@ def ensure_model(target_root: Path) -> Path:
         for url in _remote_urls(model.repo, name):
             try:
                 _download(url, target)
-                print(f"[embedding] 已下载 {name} -> {target}")
-                break
-            except Exception as exc:  # 镜像不通就换下一个
+            except Exception as exc:  # 镜像不通就换下一个（只包下载本身，打印不能进这里）
                 errors.append(f"{url}: {exc}")
+                continue
+            print(f"[embedding] 已下载 {name} -> {target}", flush=True)
+            break
         else:
             raise RuntimeError(f"下载 {name} 失败：\n  " + "\n  ".join(errors))
     return dest
@@ -84,6 +99,7 @@ def model_ready(target_root: Path) -> bool:
 
 
 def main() -> int:
+    _force_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="只检查，不下载")
     args = parser.parse_args()
