@@ -18,9 +18,9 @@ websockets>=13,<16
 latex2mathml>=3.77,<4
 mathml2omml>=0.0.2,<0.1
 
-# 可选：本地句向量语义对齐（backend/semantic.py，给笔记行定位字幕段用）。
-# 不装也能跑：模型或运行库缺失时自动退回字面相似度，只影响对齐命中率。
-# 打包版由 build_exe.ps1 收集（--collect-all），源码运行需自行 pip install。
-# onnxruntime>=1.17,<2
-# tokenizers>=0.20,<1
-# numpy>=1.26,<3
+# 本地句向量语义对齐（backend/semantic.py，给笔记行定位字幕段用）。
+# 打包版由 build_exe.ps1 用 --collect-all 收进包并内置 bge-small 模型；
+# 源码运行装上这三个才有语义对齐，没装/缺模型时静默退回字面相似度，不影响导出与笔记。
+onnxruntime>=1.17,<2
+tokenizers>=0.20,<1
+numpy>=1.26,<3
