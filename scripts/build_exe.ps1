@@ -117,6 +117,8 @@ $pyiArgs += @(
     # 模型目录由 scripts\fetch_embedding_model.py 准备（semantic.py 在 _MEI/models 下找它）
     "--collect-all", "onnxruntime",
     "--collect-all", "tokenizers",
+    # latex2mathml 运行时读包内的 unimathsymbols.txt（os.path.realpath(__file__) 定位）
+    "--collect-data", "latex2mathml",
     "--add-data", "models/bge-small-zh-v1.5;models/bge-small-zh-v1.5",
     "--collect-submodules", "mcp.server",
     "--collect-data", "mcp",

@@ -2,7 +2,10 @@
 
 导出入口在 ``main.download_summary_markdown``（``?format=docx``）。这里只做
 Markdown → Word 的有损但足够用的转换：标题层级、列表、加粗/斜体/行内代码、
-引用、表格、代码块与截图。公式保持 ``$...$`` 原文，Word 自身不解析 KaTeX。
+引用、表格、代码块、截图与公式。公式（``$...$`` / 块级 ``$$...$$``）转成
+Word 原生公式 OMML（``<m:oMath>``，Word 里可用 Alt+= 编辑）——转换走纯 Python 的
+latex2mathml → mathml2omml，**依赖缺失或公式语法错时回退成原文**，不让一条坏公式
+把整篇导出弄挂。
 
 截图路径只认任务目录内的相对引用与 ``/api/image/...``；外部 URL 不联网抓取，
 避免导出时把本机网络行为带进产物。
@@ -19,7 +22,7 @@ from docx import Document
 from docx.enum.section import WD_SECTION
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.oxml import OxmlElement
+from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn
 from docx.shared import Cm, Inches, Pt, RGBColor
 
@@ -74,7 +77,7 @@ _QUOTE_RE = re.compile(r"^>\s?(.*)$")
 _HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
 _TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
 _INLINE_RE = re.compile(
-    r"(\$\$?[^$\n]+\$\$?)"          # 公式整段保留，避免 $a*b$ 被当成斜体
+    r"(\$\$?[^$\n]+\$\$?)"          # 公式：转 OMML，避免 $a*b$ 被当成斜体
     r"|!\[([^\]]*)\]\(([^)]+)\)"
     r"|\[([^\]]+)\]\(([^)]+)\)"
     r"|\*\*(.+?)\*\*"
@@ -85,6 +88,116 @@ _INLINE_RE = re.compile(
     r"|_(.+?)_",
     re.S,
 )
+
+
+# ---- 公式：LaTeX → OMML（Word 原生公式） ----
+# OMML 是 Word 自带公式编辑器（Alt+=）的底层格式：document.xml 里只要是 <m:oMath>，
+# Word 就按原生公式渲染、点开可编辑。转换链 latex2mathml（LaTeX→MathML）+
+# mathml2omml（MathML→OMML）都是纯 Python 包，不依赖 Office，也不需要 MathType。
+_OMML_MATH_NS = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+
+
+def _normalize_latex(latex: str) -> str:
+    """转换前的兜底归一化。
+
+    - 去掉外层 ``$`` / ``$$`` 定界符与首尾空白；
+    - ``aligned`` / ``align`` 环境里的对齐符 ``&``：latex2mathml 会把它原样塞进
+      ``<mi>&</mi>``，产出的 MathML 不是合法 XML，mathml2omml 直接抛 SAXParse。
+      公式里 ``&`` 只用于对齐，去掉不影响内容（``\\\\`` 换行仍保留）。
+    """
+    source = (latex or "").strip()
+    if source.startswith("$$") and source.endswith("$$") and len(source) > 4:
+        source = source[2:-2].strip()
+    elif source.startswith("$") and source.endswith("$") and len(source) > 2:
+        source = source[1:-1].strip()
+    if re.search(r"\\begin\{(?:aligned|align)\*?\}", source):
+        source = source.replace("&", "")
+    return source
+
+
+def _latex_to_omml(latex: str) -> str | None:
+    """LaTeX → 带命名空间声明的 ``<m:oMath>`` 片段；转不了返回 None（调用方回退原文）。"""
+    source = _normalize_latex(latex)
+    if not source:
+        return None
+    try:
+        import latex2mathml.converter as _l2m
+        import mathml2omml as _m2o
+    except Exception:  # 没装依赖（源码跑但没 pip install）时静默回退成原文
+        return None
+    try:
+        mathml = _l2m.convert(source)
+        omml = _m2o.convert(mathml)
+    except Exception:  # 语法错 / 不支持的命令：一条坏公式不能让整篇导出失败
+        return None
+    if "<m:oMath" not in omml:
+        return None
+    # 片段是独立字符串，parse_xml 解析时前缀得自己声明（document 根上的 m 声明用不上）
+    return omml.replace("<m:oMath>", f"<m:oMath {_OMML_MATH_NS}>", 1)
+
+
+def _match_display_math(lines: list[str], start: int) -> tuple[str, int] | None:
+    """识别块级公式，返回 (latex 正文, 下一行号)；不是块级公式返回 None。
+
+    支持两种写法：单行 ``$$ x = 1 $$``；多行 ``$$`` / 公式行… / ``$$``
+    （首行也可写 ``$$ x = 1``）。没有闭合的 ``$$`` 不当公式，按普通正文走。
+    """
+    stripped = lines[start].strip()
+    if not stripped.startswith("$$"):
+        return None
+    if len(stripped) > 4 and stripped.endswith("$$"):
+        body = stripped[2:-2].strip()
+        return (body, start + 1) if body else None
+    if stripped != "$$" and stripped.endswith("$$"):
+        return None  # 例如 `$$$$`，既不是开也不是闭
+    collected: list[str] = []
+    first = stripped[2:].strip()
+    if first:
+        collected.append(first)
+    index = start + 1
+    while index < len(lines):
+        candidate = lines[index].strip()
+        if candidate == "$$" or candidate.endswith("$$"):
+            tail = "" if candidate == "$$" else candidate[:-2].strip()
+            if tail:
+                collected.append(tail)
+            body = "\n".join(collected).strip()
+            return (body, index + 1) if body else None
+        collected.append(candidate)
+        index += 1
+    return None
+
+
+def _zero_paragraph_indent(paragraph) -> None:
+    """段落级首行缩进清零（公文正文带 2 字符首行缩进，居中的公式不能被它带偏）。"""
+    ind = paragraph._p.get_or_add_pPr().get_or_add_ind()
+    for attr in ("left", "leftChars", "right", "rightChars", "firstLine", "firstLineChars"):
+        ind.set(qn(f"w:{attr}"), "0")
+
+
+def _add_display_math(document, latex: str, gongwen: bool = False) -> bool:
+    """块级公式：居中段落 + ``m:oMathPara``（Word 的独立公式段落）。转不了返回 False。"""
+    fragment = _latex_to_omml(latex)
+    if fragment is None:
+        return False
+    inner = fragment.replace(f"<m:oMath {_OMML_MATH_NS}>", "<m:oMath>", 1)
+    wrapped = (
+        f"<m:oMathPara {_OMML_MATH_NS}>"
+        '<m:oMathParaPr><m:jc m:val="center"/></m:oMathParaPr>'
+        f"{inner}</m:oMathPara>"
+    )
+    try:
+        element = parse_xml(wrapped)
+    except Exception:
+        return False
+    paragraph = document.add_paragraph()
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _zero_paragraph_indent(paragraph)
+    if gongwen:
+        # 公文正文是固定行距 28 磅，带分式的公式会被裁掉；公式段落改自动行距
+        paragraph.paragraph_format.line_spacing = 1.0
+    paragraph._p.append(element)
+    return True
 
 
 def markdown_to_docx(
@@ -106,6 +219,13 @@ def markdown_to_docx(
         if line.strip().startswith("```"):
             index = _add_code_block(document, lines, index)
             continue
+        math_block = _match_display_math(lines, index)
+        if math_block is not None:
+            latex, next_index = math_block
+            if _add_display_math(document, latex, gongwen=gongwen):
+                index = next_index
+                continue
+            # 转换失败：不吞行，落回下面的普通段落处理（原文照样留在文档里）
         table_end = _add_table(document, lines, index, task_dir)
         if table_end is not None:
             index = table_end
@@ -827,7 +947,11 @@ def _add_inline(
             _add_run(paragraph, text[position : match.start()], bold=bold_all)
         groups = match.groups()
         if groups[0]:  # 公式
-            _add_run(paragraph, groups[0], bold=bold_all)
+            fragment = _latex_to_omml(groups[0])
+            if fragment is not None:
+                paragraph._p.append(parse_xml(fragment))
+            else:
+                _add_run(paragraph, groups[0], bold=bold_all)
         elif groups[1] is not None and groups[2] is not None:  # 图片
             _add_image(paragraph, groups[1], groups[2], task_dir)
         elif groups[3] is not None and groups[4] is not None:  # 链接
