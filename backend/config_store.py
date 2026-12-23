@@ -39,8 +39,16 @@ LOGGER = logging.getLogger(__name__)
 LLM_KEYS_FILE = "llm_keys.json"
 LLM_CONFIG_FILE = "llm_config.json"
 BILI_CREDENTIALS_FILE = "bili_credentials.json"
+YOUTUBE_CREDENTIALS_FILE = "youtube_credentials.json"
 KEYS_SCHEMA_VERSION = 1
 BILI_SCHEMA_VERSION = 1
+YOUTUBE_SCHEMA_VERSION = 1
+
+_YOUTUBE_ALLOWED_DOMAINS = ("youtube.com", "youtu.be", "google.com")
+_YOUTUBE_PRIMARY_LOGIN_COOKIES = frozenset({"SID", "__Secure-1PSID", "__Secure-3PSID"})
+_YOUTUBE_SECONDARY_LOGIN_COOKIES = frozenset(
+    {"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "HSID", "SSID", "APISID"}
+)
 
 
 def _now() -> str:
@@ -53,6 +61,128 @@ class BiliCredentialsUnavailable(RuntimeError):
     与"从未保存过"必须区分：静默当成未登录会让任务改用匿名请求，
     失败原因漂到 412 风控上，用户完全看不出是凭据的问题。
     """
+
+
+class YouTubeCredentialsUnavailable(RuntimeError):
+    """本机存过 YouTube 凭据但解不开（换机器 / 换 Windows 账户 / 盐值丢失）。
+
+    与"从未保存过"必须区分：静默退回匿名会把报错漂到机器人验证风控上。
+    """
+
+
+def _is_youtube_cookie_domain(domain: str) -> bool:
+    host = domain.strip().lower().lstrip(".")
+    if not host:
+        return False
+    return any(host == base or host.endswith("." + base) for base in _YOUTUBE_ALLOWED_DOMAINS)
+
+
+def normalize_youtube_cookies_txt(raw: str) -> tuple[str, dict[str, Any]]:
+    """清洗并校验 Netscape 格式的 YouTube cookies.txt。
+
+    仅保留 youtube.com / youtu.be / google.com 域名下的条目（过滤掉用户导出的无关网站
+    Cookie，减少隐私暴露）；保留 `#HttpOnly_` 前缀以兼容浏览器扩展导出格式。
+    """
+    text = (raw or "").lstrip("\ufeff")
+    ordered: dict[tuple[str, str, str], tuple[str, str, str, str, str, str, str]] = {}
+    youtube_domain_cookies: dict[str, str] = {}
+    all_cookies: dict[str, str] = {}
+
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        http_only = False
+        if line.startswith("#HttpOnly_"):
+            http_only = True
+            line = line[len("#HttpOnly_"):]
+        elif line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain = parts[0].strip()
+        if not _is_youtube_cookie_domain(domain):
+            continue
+        include_subdomains = "TRUE" if parts[1].strip().upper() == "TRUE" or domain.startswith(".") else "FALSE"
+        path = parts[2].strip() or "/"
+        secure = "TRUE" if parts[3].strip().upper() == "TRUE" else "FALSE"
+        raw_expires = parts[4].strip()
+        try:
+            expires_int = max(0, int(float(raw_expires))) if raw_expires else 0
+        except ValueError:
+            expires_int = 0
+        name = parts[5].strip().replace("\t", "").replace("\r", "").replace("\n", "")
+        value = "\t".join(parts[6:]).replace("\t", "").replace("\r", "").replace("\n", "")
+        if not name or not value:
+            continue
+        domain_field = f"#HttpOnly_{domain}" if http_only else domain
+        key = (domain.lower(), path, name)
+        ordered[key] = (
+            domain_field,
+            include_subdomains,
+            path,
+            secure,
+            str(expires_int),
+            name,
+            value,
+        )
+        all_cookies[name] = value
+        bare_host = domain.lower().lstrip(".")
+        if bare_host == "youtube.com" or bare_host.endswith(".youtube.com"):
+            youtube_domain_cookies[name] = value
+
+    if not ordered or not youtube_domain_cookies:
+        raise ValueError(
+            "未识别到有效的 YouTube Cookie（请导入 Netscape 格式的 cookies.txt，并确保包含 youtube.com 域名条目）"
+        )
+
+    login_info = youtube_domain_cookies.get("LOGIN_INFO", "")
+    has_login_info = bool(login_info and login_info.lower() != "deleted" and len(login_info) > 8)
+    has_sid = any(
+        all_cookies.get(name, "").lower() not in {"", "deleted"}
+        for name in _YOUTUBE_PRIMARY_LOGIN_COOKIES
+    )
+    has_secondary = any(
+        all_cookies.get(name, "").lower() not in {"", "deleted"}
+        for name in _YOUTUBE_SECONDARY_LOGIN_COOKIES
+    )
+    has_login_cookies = has_login_info or (has_sid and has_secondary)
+
+    lines = ["# Netscape HTTP Cookie File"]
+    for fields in ordered.values():
+        lines.append("\t".join(fields))
+    normalized = "\n".join(lines) + "\n"
+    meta = {
+        "cookie_count": len(ordered),
+        "youtube_cookie_count": len(youtube_domain_cookies),
+        "has_login_cookies": has_login_cookies,
+    }
+    return normalized, meta
+
+
+def extract_youtube_cookie_header(cookies_txt: str) -> str:
+    """从 Netscape cookies.txt 提取 `.youtube.com` 的 Cookie 请求头（用于直拉字幕）。"""
+    pairs: dict[str, str] = {}
+    for raw_line in (cookies_txt or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        bare_host = parts[0].strip().lower().lstrip(".")
+        if bare_host != "youtube.com" and not bare_host.endswith(".youtube.com"):
+            continue
+        name = parts[5].strip()
+        value = parts[6].strip()
+        if name and value:
+            pairs[name] = value
+    return "; ".join(f"{name}={value}" for name, value in pairs.items())
 
 
 class ConfigStore:
@@ -343,6 +473,67 @@ class ConfigStore:
 
     def clear_bili_credentials(self) -> None:
         self._clear(BILI_CREDENTIALS_FILE)
+
+    # ---- YouTube 凭据 ----
+
+    def youtube_credentials_status(self) -> dict[str, Any]:
+        """对外视图：只读保存时记下的元数据，从不解密 cookies_txt 原文。"""
+        payload = self._read(YOUTUBE_CREDENTIALS_FILE)
+        if not payload or not payload.get("cookies_txt"):
+            return {"saved": False}
+        return {
+            "saved": True,
+            "cookie_count": int(payload.get("cookie_count") or 0),
+            "has_login_cookies": bool(payload.get("has_login_cookies")),
+            "source": str(payload.get("source") or "cookies_txt"),
+            "updated_at": str(payload.get("updated_at") or ""),
+        }
+
+    def load_youtube_credentials(self) -> dict[str, Any] | None:
+        payload = self._read(YOUTUBE_CREDENTIALS_FILE)
+        if not payload or not payload.get("cookies_txt"):
+            return None
+        envelope = payload.get("cookies_txt")
+        if isinstance(envelope, str):
+            text = envelope
+        elif isinstance(envelope, dict):
+            try:
+                text = secret_box.unprotect(envelope, entropy_file=self._entropy_path())
+            except secret_box.SecretBoxError as error:
+                LOGGER.warning("本机 YouTube 凭据解密失败（%s）：%s", error.code, error)
+                raise YouTubeCredentialsUnavailable(
+                    f"本机 YouTube 凭据无法解密（{error.code}），可能来自其他机器或另一个 Windows 账户。"
+                    "请在「YouTube 访问凭据」中重新登录或重新导入 cookies.txt"
+                ) from error
+        else:
+            return None
+        if not text.strip():
+            return None
+        return {
+            "cookies_txt": text,
+            "source": str(payload.get("source") or "cookies_txt"),
+            "has_login_cookies": bool(payload.get("has_login_cookies")),
+        }
+
+    def save_youtube_credentials(
+        self, cookies_txt: str, *, source: str = "cookies_txt"
+    ) -> dict[str, Any]:
+        normalized, meta = normalize_youtube_cookies_txt(cookies_txt)
+        envelope = secret_box.protect(normalized, entropy_file=self._entropy_path())
+        payload: dict[str, Any] = {
+            "version": YOUTUBE_SCHEMA_VERSION,
+            "cookies_txt": envelope,
+            "cookie_count": meta["cookie_count"],
+            "has_login_cookies": meta["has_login_cookies"],
+            "source": source if source in {"browser", "cookies_txt"} else "cookies_txt",
+            "updated_at": _now(),
+        }
+        with self._lock:
+            self._write(YOUTUBE_CREDENTIALS_FILE, payload)
+        return self.youtube_credentials_status()
+
+    def clear_youtube_credentials(self) -> None:
+        self._clear(YOUTUBE_CREDENTIALS_FILE)
 
     def _seal_bili(
         self, sessdata: str, bili_jct: str, buvid3: str

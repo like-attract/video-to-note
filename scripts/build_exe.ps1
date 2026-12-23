@@ -111,6 +111,7 @@ $pyiArgs = @(
 $pyiArgs += $vcAdd
 $pyiArgs += @(
     "--collect-data", "faster_whisper",
+    "--collect-data", "yt_dlp_ejs",
     "--collect-data", "docx",
     "--collect-all", "sherpa_onnx",
     # 句向量语义对齐：onnxruntime 的 DLL/capi 与 tokenizers 的 Rust 扩展都要整包收，
