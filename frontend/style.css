@@ -240,6 +240,17 @@ button, select { cursor: pointer; }
 .bili-login-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .bili-login-row .button { min-height: 32px; padding: 5px 12px; font-size: 12px; }
 .bili-login-status { min-width: 0; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.cookies-textarea {
+    width: 100%;
+    min-height: 70px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+    resize: vertical;
+}
 
 .hint-bar {
     display: flex;
