@@ -31,6 +31,9 @@ LOGIN_URL = "https://www.youtube.com/"
 SESSION_TTL_SECONDS = 300
 CDP_PORT_START = 9353
 CDP_PORT_COUNT = 10
+# 检测到 .youtube.com 出现 LOGIN_INFO + SAPISID 后额外等待的落稳时间（秒），
+# 让重定向尾部的 SIDCC / __Secure-*PSIDTS / PREF 等伴生 Cookie 全部落完再关窗。
+SETTLE_DELAY_SECONDS = 1.5
 
 
 # 同 bili_login / douyin_login：urllib 在 Windows 会读注册表系统代理，
@@ -203,7 +206,8 @@ class YouTubeLoginManager:
                 await asyncio.sleep(1)
 
         if found and self.session is not None:
-            cookies_txt, count = found
+            settled = await self._settle_logged_in_cookies(found)
+            cookies_txt, count = settled
             self._mark_ready(
                 self.session,
                 cookies_txt,
@@ -212,6 +216,17 @@ class YouTubeLoginManager:
             )
             asyncio.create_task(self.cancel())
         return self._describe()
+
+    async def _settle_logged_in_cookies(
+        self, initial: tuple[str, int]
+    ) -> tuple[str, int]:
+        """拿到首个满足认证要求的快照后短暂等待再重抓一次，补齐尾部伴生 Cookie。"""
+        if SETTLE_DELAY_SECONDS > 0:
+            await asyncio.sleep(SETTLE_DELAY_SECONDS)
+            refreshed = await self._fetch_logged_in_cookies()
+            if refreshed is not None:
+                return refreshed
+        return initial
 
     def _alive(self) -> bool:
         return bool(self.session and self.session.process and self.session.process.poll() is None)
@@ -308,7 +323,8 @@ class YouTubeLoginManager:
         except asyncio.TimeoutError:
             return self._describe()
         if found:
-            cookies_txt, count = found
+            settled = await self._settle_logged_in_cookies(found)
+            cookies_txt, count = settled
             self._mark_ready(
                 session,
                 cookies_txt,

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import urllib.error
@@ -1687,11 +1688,26 @@ class VideoProcessor:
             return response.read().decode("utf-8-sig", errors="replace")
 
     @staticmethod
+    def _bundled_quickjs_path() -> Path | None:
+        """查找随程序内置的 QuickJS-ng（bin/qjs.exe）。"""
+        candidates: list[Path] = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "bin" / "qjs.exe")
+        candidates.append(Path(__file__).resolve().parent.parent / "bin" / "qjs.exe")
+        candidates.append(Path(sys.executable).resolve().parent / "bin" / "qjs.exe")
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    @staticmethod
     def _detect_js_runtimes() -> dict[str, dict[str, Any]]:
         """探测本机可用的 JS 运行时供 yt-dlp EJS 解 YouTube 挑战。
 
-        yt-dlp 2026+ 默认只认 deno；显式把本机已装的 deno/node/bun/quickjs 报给它，
-        装过 Node.js 等环境的用户无需另装 deno 也能直接解 web/tv 挑战。
+        yt-dlp 2026+ 默认只认 deno；显式把本机已装的 deno/node/bun/quickjs 以及随包内置的
+        QuickJS-ng（bin/qjs.exe）报给它。装过 Node/Deno 的机器优先用系统运行时，普通无开发
+        环境的 Windows 便携版也能直接走内置 QuickJS-ng 解挑战。
         """
         runtimes: dict[str, dict[str, Any]] = {}
         program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
@@ -1707,7 +1723,6 @@ class VideoProcessor:
                 ),
             ),
             ("bun", ("bun",), (Path.home() / ".bun" / "bin" / "bun.exe",)),
-            ("quickjs", ("qjs", "quickjs"), ()),
         )
         for runtime_name, bins, extra_paths in candidates:
             found = next((path for name in bins if (path := shutil.which(name))), None)
@@ -1715,7 +1730,30 @@ class VideoProcessor:
                 found = next((str(path) for path in extra_paths if path.is_file()), None)
             if found:
                 runtimes[runtime_name] = {"path": found}
+        bundled_qjs = VideoProcessor._bundled_quickjs_path()
+        if bundled_qjs is not None:
+            runtimes["quickjs"] = {"path": str(bundled_qjs)}
+        else:
+            sys_qjs = next((path for name in ("qjs", "quickjs") if (path := shutil.which(name))), None)
+            if sys_qjs:
+                runtimes["quickjs"] = {"path": sys_qjs}
         return runtimes
+
+    @staticmethod
+    def describe_js_runtimes() -> str:
+        """返回用于任务日志的脱敏 JS 运行时摘要（不含本机路径）。"""
+        runtimes = VideoProcessor._detect_js_runtimes()
+        if not runtimes:
+            return "无"
+        bundled = VideoProcessor._bundled_quickjs_path()
+        bundled_str = str(bundled) if bundled is not None else ""
+        labels: list[str] = []
+        for name, cfg in runtimes.items():
+            if name == "quickjs" and bundled_str and str(cfg.get("path") or "") == bundled_str:
+                labels.append("quickjs(内置)")
+            else:
+                labels.append(name)
+        return ", ".join(labels)
 
     @staticmethod
     def youtube_blocked_reason(error: Exception | str) -> str | None:

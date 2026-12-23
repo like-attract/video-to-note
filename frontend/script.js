@@ -2413,8 +2413,8 @@ async function refreshYouTubeSavedState() {
         line.hidden = !youtubeSavedState.saved;
         if (youtubeSavedState.saved) {
             const loginTag = youtubeSavedState.has_login_cookies
-                ? '含登录态'
-                : '未检测到登录态 Cookie（若仍撞验证请先登录 YouTube 再导出）';
+                ? '含完整登录态'
+                : '未检测到完整的 YouTube 登录态（建议点「重新登录（换账号）」或登录后重新导出 cookies.txt）';
             const srcTag = youtubeSavedState.source === 'browser' ? '浏览器登录' : 'cookies.txt';
             line.textContent = `本机已加密保存 YouTube 凭据（${srcTag} · ${youtubeSavedState.cookie_count} 条 Cookie · ${loginTag}），任务会自动携带。`;
         } else {

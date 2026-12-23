@@ -1935,7 +1935,11 @@ async def _download_shot_source(
             _mark_paused()
             return
         state = read_shot_state(task_id)
-        has_yt_creds = bool(url_source == VideoSource.YOUTUBE and cookie)
+        has_yt_creds = bool(
+            url_source == VideoSource.YOUTUBE
+            and cookie
+            and cookie.get("has_login_cookies")
+        )
         friendly_err = friendly_task_error(
             str(exc),
             source=url_source,
@@ -3909,10 +3913,35 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                     "cookies_txt": normalized_yt,
                     "source": "request",
                     "has_login_cookies": yt_meta["has_login_cookies"],
+                    "cookie_count": yt_meta["cookie_count"],
                 }
             else:
                 youtube_cookie = config_store.load_youtube_credentials()
-            has_youtube_credentials = bool(youtube_cookie)
+            has_youtube_credentials = bool(
+                youtube_cookie and youtube_cookie.get("has_login_cookies")
+            )
+            js_summary = VideoProcessor.describe_js_runtimes()
+            if youtube_cookie:
+                src_label = (
+                    "浏览器登录"
+                    if youtube_cookie.get("source") == "browser"
+                    else ("本次请求" if youtube_cookie.get("source") == "request" else "cookies.txt")
+                )
+                count_val = int(youtube_cookie.get("cookie_count") or 0)
+                if youtube_cookie.get("has_login_cookies"):
+                    auth_label = "认证态完整（含 .youtube.com LOGIN_INFO + SAPISID）"
+                else:
+                    auth_label = (
+                        "认证态不完整（缺少 .youtube.com 的 LOGIN_INFO 或 SAPISID，"
+                        "yt-dlp 将按未登录处理，请点「重新登录（换账号）」）"
+                    )
+                task["logs"].append(
+                    f"YouTube 环境：已加载凭据（{src_label}，{count_val} 条，{auth_label}），JS 运行时={js_summary}"
+                )
+            else:
+                task["logs"].append(
+                    f"YouTube 环境：未配置凭据（匿名），JS 运行时={js_summary}"
+                )
         if source_kind == VideoSource.DOUYIN:
             cookie: dict[str, Any] | None = douyin_cookie
         elif source_kind == VideoSource.YOUTUBE:

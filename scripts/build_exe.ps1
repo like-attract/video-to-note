@@ -1,7 +1,8 @@
 ﻿param(
     [string]$Python = "",
     [switch]$SkipInstall,
-    [switch]$SkipModelFetch
+    [switch]$SkipModelFetch,
+    [switch]$SkipQuickJsFetch
 )
 
 $ErrorActionPreference = "Stop"
@@ -46,6 +47,16 @@ if (-not $SkipModelFetch) {
 }
 & $Python (Join-Path $projectRoot "scripts\fetch_embedding_model.py") --check
 if ($LASTEXITCODE -ne 0) { throw "缺少内置句向量模型：models\bge-small-zh-v1.5" }
+
+# 内置轻量 JS 运行时（QuickJS-ng，约 1.8MB）不入库，打包前拉到 bin\qjs.exe。
+# 没装 Node.js / Deno 的用户登录 YouTube 后，yt-dlp 会切到 tv_downgraded / web 客户端
+# 并依赖 JS 运行时解 EJS 挑战；缺了它会导致登录过风控后仍拿不到格式。
+if (-not $SkipQuickJsFetch) {
+    & $Python (Join-Path $projectRoot "scripts\fetch_quickjs.py")
+    if ($LASTEXITCODE -ne 0) { throw "内置 QuickJS-ng 下载失败（离线构建可先备好 bin\qjs.exe 再带 -SkipQuickJsFetch）" }
+}
+& $Python (Join-Path $projectRoot "scripts\fetch_quickjs.py") --check
+if ($LASTEXITCODE -ne 0) { throw "缺少内置 QuickJS-ng：bin\qjs.exe" }
 
 Set-Location -LiteralPath $projectRoot
 
@@ -121,6 +132,7 @@ $pyiArgs += @(
     # latex2mathml 运行时读包内的 unimathsymbols.txt（os.path.realpath(__file__) 定位）
     "--collect-data", "latex2mathml",
     "--add-data", "models/bge-small-zh-v1.5;models/bge-small-zh-v1.5",
+    "--add-binary", "bin/qjs.exe;bin",
     "--collect-submodules", "mcp.server",
     "--collect-data", "mcp",
     "--version-file", "scripts\version_info.txt",

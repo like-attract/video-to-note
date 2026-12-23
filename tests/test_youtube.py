@@ -61,6 +61,56 @@ def test_normalize_youtube_cookies_detects_missing_login_cookies() -> None:
     assert meta["has_login_cookies"] is False
 
 
+def test_google_domain_cookies_alone_do_not_count_as_youtube_login() -> None:
+    """复现 1.5.3 首个测试包群测踩到的提前关窗 Bug：
+    accounts.google.com 刚写下 .google.com 的 SID/SAPISID、尚未跳回 youtube.com 落
+    LOGIN_INFO + SAPISID 时，绝不能判为已登录。
+    """
+    half_logged_in = (
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tVISITOR_INFO1_LIVE\tvisitor123\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tYSC\tysc123\n"
+        ".google.com\tTRUE\t/\tTRUE\t1893456000\tSID\tgoogle_sid_value\n"
+        ".google.com\tTRUE\t/\tTRUE\t1893456000\tSAPISID\tgoogle_sapisid_value\n"
+    )
+    _, meta = normalize_youtube_cookies_txt(half_logged_in)
+    assert meta["cookie_count"] == 4
+    assert meta["has_login_cookies"] is False
+
+
+def test_login_info_without_youtube_sapisid_does_not_count_as_login() -> None:
+    """严格对齐 yt-dlp `_has_auth_cookies`：.youtube.com 须同时有 LOGIN_INFO 与 SAPISID 之一。"""
+    only_login_info = (
+        "# Netscape HTTP Cookie File\n"
+        "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1893456000\tLOGIN_INFO\tAFmmF2swLONG_TOKEN_VALUE\n"
+    )
+    _, meta = normalize_youtube_cookies_txt(only_login_info)
+    assert meta["has_login_cookies"] is False
+
+    only_sapisid = (
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t1893456000\t__Secure-3PAPISID\tsapisid_only\n"
+    )
+    _, meta2 = normalize_youtube_cookies_txt(only_sapisid)
+    assert meta2["has_login_cookies"] is False
+
+
+def test_v1_youtube_credentials_status_and_load_recheck(tmp_path: Path) -> None:
+    """旧版 v1 落盘的半成品凭据：status 不盲信旧的 has_login_cookies=True，load 现算真值。"""
+    store = ConfigStore(tmp_path)
+    store.save_youtube_credentials(VISITOR_ONLY_YT_COOKIES_TXT, source="browser")
+    cred_file = tmp_path / YOUTUBE_CREDENTIALS_FILE
+    record = json.loads(cred_file.read_text(encoding="utf-8"))
+    record["version"] = 1
+    record["has_login_cookies"] = True  # 模拟 1.5.3 首个测试包的误判标记
+    cred_file.write_text(json.dumps(record), encoding="utf-8")
+
+    assert store.youtube_credentials_status()["has_login_cookies"] is False
+    loaded = store.load_youtube_credentials()
+    assert loaded is not None
+    assert loaded["has_login_cookies"] is False
+
+
 def test_normalize_youtube_cookies_rejects_empty_or_non_youtube_text() -> None:
     with pytest.raises(ValueError):
         normalize_youtube_cookies_txt("")
@@ -126,6 +176,15 @@ def test_cdp_cookies_to_netscape_roundtrips_through_normalizer() -> None:
                 "value": "AFmmF2swLONG_TOKEN_VALUE",
             },
             {
+                "domain": ".youtube.com",
+                "path": "/",
+                "secure": True,
+                "httpOnly": False,
+                "expires": 1893456000.5,
+                "name": "__Secure-3PAPISID",
+                "value": "sapisid_3p_value",
+            },
+            {
                 "domain": ".example.com",
                 "path": "/",
                 "secure": False,
@@ -137,7 +196,7 @@ def test_cdp_cookies_to_netscape_roundtrips_through_normalizer() -> None:
         ]
     )
     normalized, meta = normalize_youtube_cookies_txt(raw)
-    assert meta["cookie_count"] == 1
+    assert meta["cookie_count"] == 2
     assert meta["has_login_cookies"] is True
     assert "#HttpOnly_.youtube.com" in normalized
 
@@ -165,11 +224,16 @@ async def test_youtube_login_manager_saves_on_ready_and_force_clears_profile(
     monkeypatch.setattr("backend.youtube_login.find_browser", lambda: "msedge.exe")
     monkeypatch.setattr("backend.youtube_login.free_cdp_port", lambda: 9353)
     monkeypatch.setattr("backend.youtube_login.subprocess.Popen", lambda args: FakeProc())
+    monkeypatch.setattr("backend.youtube_login.SETTLE_DELAY_SECONDS", 0.0)
     monkeypatch.setattr(YouTubeLoginManager, "_kill_profile_browsers", staticmethod(lambda _p: None))
 
     normalized, _ = normalize_youtube_cookies_txt(SAMPLE_YT_COOKIES_TXT)
+    fetch_calls = 0
+
     async def fake_fetch(self: YouTubeLoginManager) -> tuple[str, int] | None:
-        return normalized, 4
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return normalized, 4 if fetch_calls == 1 else 6
 
     monkeypatch.setattr(YouTubeLoginManager, "_fetch_logged_in_cookies", fake_fetch)
 
@@ -180,6 +244,45 @@ async def test_youtube_login_manager_saves_on_ready_and_force_clears_profile(
     assert result["cookie_count"] == 4
     assert len(saved_payloads) == 1
     assert not stale_marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_youtube_login_manager_settles_and_refreshes_trailing_cookies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved_payloads: list[str] = []
+    manager = YouTubeLoginManager(
+        tmp_path, save_cookies=lambda txt: saved_payloads.append(txt)
+    )
+    monkeypatch.setattr("backend.youtube_login.SETTLE_DELAY_SECONDS", 0.01)
+    calls = 0
+
+    async def fake_fetch(self: YouTubeLoginManager) -> tuple[str, int] | None:
+        nonlocal calls
+        calls += 1
+        return ("# Netscape HTTP Cookie File\nsettled\n", 12)
+
+    monkeypatch.setattr(YouTubeLoginManager, "_fetch_logged_in_cookies", fake_fetch)
+    txt, count = await manager._settle_logged_in_cookies(("initial", 2))
+    assert calls == 1
+    assert count == 12
+    assert "settled" in txt
+
+
+def test_bundled_quickjs_detection_and_sanitized_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_qjs = tmp_path / "qjs.exe"
+    fake_qjs.write_bytes(b"MZ")
+    monkeypatch.setattr(VideoProcessor, "_bundled_quickjs_path", staticmethod(lambda: fake_qjs))
+    monkeypatch.setattr("backend.video_processor.shutil.which", lambda _name: None)
+    monkeypatch.setattr("backend.video_processor.Path.is_file", lambda self: self == fake_qjs)
+
+    runtimes = VideoProcessor._detect_js_runtimes()
+    assert runtimes == {"quickjs": {"path": str(fake_qjs)}}
+    summary = VideoProcessor.describe_js_runtimes()
+    assert summary == "quickjs(内置)"
+    assert str(tmp_path) not in summary
 
 
 # ---- VideoProcessor YouTube 专项适配 ----
@@ -473,6 +576,11 @@ async def test_corrupt_bili_credentials_do_not_break_youtube_task(
     )
     await main.process_video_task(tid, req)
     assert main.tasks[tid]["status"] == "completed"
+    # 日志中必须带一行脱敏的 YouTube 环境诊断信息（凭据状态 + JS 运行时），绝不含明文 token
+    diag_lines = [line for line in main.tasks[tid]["logs"] if line.startswith("YouTube 环境：")]
+    assert len(diag_lines) == 1
+    assert "未配置凭据（匿名）" in diag_lines[0]
+    assert "JS 运行时=" in diag_lines[0]
 
 
 # ---- MCP 工具 ----
