@@ -72,7 +72,13 @@ from . import paraformer_asr, secret_box
 from . import asr_process
 from . import online_asr
 from . import update_check
-from .config_store import BiliCredentialsUnavailable, LLM_KEYS_FILE, ConfigStore
+from .config_store import (
+    BiliCredentialsUnavailable,
+    LLM_KEYS_FILE,
+    ConfigStore,
+    YouTubeCredentialsUnavailable,
+    normalize_youtube_cookies_txt,
+)
 from .llm_summarizer import (
     LONG_TRANSCRIPT_CHARACTERS,
     LLMSummarizer,
@@ -84,6 +90,7 @@ from .llm_summarizer import (
 )
 from .bili_login import BiliLoginManager
 from .douyin_login import DouyinLoginManager
+from .youtube_login import YouTubeLoginManager
 from . import notes_edit
 from . import semantic
 from .transcript import (
@@ -216,7 +223,7 @@ async def app_lifespan(_: FastAPI):
         yield
 
 
-app = FastAPI(title="VideoToNo API", version="1.5.2", lifespan=app_lifespan)
+app = FastAPI(title="VideoToNo API", version="1.5.3", lifespan=app_lifespan)
 
 
 def is_loopback_client(host: str | None) -> bool:
@@ -528,10 +535,17 @@ def save_scanned_bili_credentials(cookies: dict[str, str]) -> None:
     )
 
 
+def save_scanned_youtube_credentials(cookies_txt: str) -> dict[str, Any]:
+    return config_store.save_youtube_credentials(cookies_txt, source="browser")
+
+
 bili_login_manager = BiliLoginManager(
     WORKSPACE_DIR, save_cookies=save_scanned_bili_credentials
 )
 douyin_login_manager = DouyinLoginManager(WORKSPACE_DIR)
+youtube_login_manager = YouTubeLoginManager(
+    WORKSPACE_DIR, save_cookies=save_scanned_youtube_credentials
+)
 tasks: dict[str, dict[str, Any]] = {}
 running_jobs: dict[str, asyncio.Task[None]] = {}
 # 截图素材源下载的取消开关与后台任务：暂停、切换清晰度都靠它终止当前这一次下载，
@@ -588,6 +602,10 @@ class BiliCredentialsPayload(BaseModel):
     sessdata: str = ""
     bili_jct: str = ""
     buvid3: str = ""
+
+
+class YouTubeCredentialsPayload(BaseModel):
+    cookies_txt: str = ""
 
 
 class LLMConfig(BaseModel):
@@ -667,6 +685,7 @@ class SummarizeRequest(BaseModel):
     bilibili_pages: list[int] | None = None
     bilibili_cookie: BilibiliCookie | None = None
     douyin_cookie: DouyinCookie | None = None
+    youtube_cookies: str | None = None
     llm_config: LLMConfig
 
     @model_validator(mode="before")
@@ -713,6 +732,7 @@ class TranscribeRequest(BaseModel):
     bilibili_pages: list[int] | None = None
     bilibili_cookie: BilibiliCookie | None = None
     douyin_cookie: DouyinCookie | None = None
+    youtube_cookies: str | None = None
 
 
 class BiliPagesRequest(BaseModel):
@@ -1131,7 +1151,7 @@ async def submit_video_task(
         if not normalized:
             raise HTTPException(
                 status_code=422,
-                detail="无法识别视频链接：支持 http(s) 链接，或包含 B 站/抖音链接的分享文本",
+                detail="无法识别视频链接：支持 http(s) 链接，或包含 B 站/YouTube/抖音链接的分享文本",
             )
         request.video_url = normalized
     reused_task_id = request.resume_task_id
@@ -1808,7 +1828,11 @@ async def _ensure_shot_baseline(task_id: str, state: dict[str, Any]) -> dict[str
     return state
 
 
-def _shot_quality_warning(actual_height: int | None, quality: str) -> str | None:
+def _shot_quality_warning(
+    actual_height: int | None,
+    quality: str,
+    source_kind: VideoSource | None = None,
+) -> str | None:
     """素材源实际高度低于档位要求时才提示「只拿到 XXP」。
 
     1.5.2 之前这里靠**下载前**探一次 B 站登录态（``bili_login_state``）来预告
@@ -1817,10 +1841,12 @@ def _shot_quality_warning(actual_height: int | None, quality: str) -> str | None
     """
     min_height = SHOT_QUALITY_MIN_HEIGHTS.get(quality, 360)
     if actual_height is not None and actual_height < min_height:
-        return (
-            f"实际只拿到 {actual_height}P：B 站没有下发更高清晰度"
-            "（720P 需登录，1080P 需大会员）"
-        )
+        if source_kind is None or source_kind == VideoSource.BILIBILI:
+            return (
+                f"实际只拿到 {actual_height}P：B 站没有下发更高清晰度"
+                "（720P 需登录，1080P 需大会员）"
+            )
+        return f"实际只拿到 {actual_height}P：该视频源未提供更高清晰度"
     return None
 
 
@@ -1828,19 +1854,26 @@ async def _download_shot_source(
     task_id: str,
     url: str,
     quality: str,
-    cookie: dict[str, str] | None = None,
+    cookie: dict[str, Any] | None = None,
 ) -> None:
     """后台下载素材源；进度与结果都写回 shot_state.json。
 
     暂停或切换清晰度时会把取消开关置位，下载线程尽快停下并保留 .part 半成品；
     切回同一档位会从断点续传，不会从头再来。
 
-    ``cookie`` 必须一路带到 yt-dlp：不带就是匿名下载，B 站只给 480P，还会误报
-    「登录态已失效」。面板触发的重新下载拿不到当次请求的 cookie，退回本机保存的那份。
+    ``cookie`` 必须一路带到 yt-dlp：不带就是匿名下载，B 站只给 480P，YouTube 则可能
+    撞机器人验证。面板触发的重新下载拿不到当次请求的 cookie，按平台退回本机保存的那份。
     """
+    try:
+        url_source = VideoProcessor.detect_source(url)
+    except ValueError:
+        url_source = VideoSource.OTHER
     if cookie is None:
         try:
-            cookie = config_store.load_bili_credentials()
+            if url_source == VideoSource.BILIBILI:
+                cookie = config_store.load_bili_credentials()
+            elif url_source == VideoSource.YOUTUBE:
+                cookie = config_store.load_youtube_credentials()
         except Exception:  # 凭据解不开就按匿名下，提示由下载层自己给
             cookie = None
     stop = threading.Event()
@@ -1902,7 +1935,13 @@ async def _download_shot_source(
             _mark_paused()
             return
         state = read_shot_state(task_id)
-        state["source"].update(ready=False, progress=0, error=str(exc))
+        has_yt_creds = bool(url_source == VideoSource.YOUTUBE and cookie)
+        friendly_err = friendly_task_error(
+            str(exc),
+            source=url_source,
+            has_youtube_credentials=has_yt_creds,
+        )
+        state["source"].update(ready=False, progress=0, error=friendly_err)
         write_shot_state(task_id, state)
         return
     finally:
@@ -1914,7 +1953,7 @@ async def _download_shot_source(
     actual_height = dimensions[1] if dimensions else None
     # 只有真的没拿到档位要求的清晰度才提示；下载成功时必须清掉旧 warning，
     # 否则登录态那一类过时提示会一直挂在面板上（用户 2026-12-11 反馈）。
-    warning = _shot_quality_warning(actual_height, quality)
+    warning = _shot_quality_warning(actual_height, quality, source_kind=url_source)
     state = read_shot_state(task_id)
     state["quality"] = quality
     state["source"].update(
@@ -3073,6 +3112,30 @@ async def clear_bili_credentials() -> dict[str, bool]:
     return {"saved": False}
 
 
+@app.get("/api/youtube-credentials")
+async def get_youtube_credentials() -> dict[str, Any]:
+    """Return saved YouTube credential status without decrypting cookies."""
+    return config_store.youtube_credentials_status()
+
+
+@app.post("/api/youtube-credentials")
+async def save_youtube_credentials(payload: YouTubeCredentialsPayload) -> dict[str, Any]:
+    try:
+        return config_store.save_youtube_credentials(
+            payload.cookies_txt, source="cookies_txt"
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except secret_box.SecretBoxError as error:
+        raise HTTPException(status_code=500, detail=f"本机加密保存失败：{error}") from error
+
+
+@app.delete("/api/youtube-credentials")
+async def clear_youtube_credentials() -> dict[str, bool]:
+    config_store.clear_youtube_credentials()
+    return {"saved": False}
+
+
 def previous_bili_pages(normalized_url: str) -> list[int] | None:
     """该视频最近一次任务显式勾选的分 P（新任务在前扫描，没有则 None）。
 
@@ -3408,6 +3471,28 @@ async def douyin_login_status() -> dict[str, Any]:
 @app.post("/api/douyin-login/cancel")
 async def douyin_login_cancel() -> dict[str, Any]:
     return await douyin_login_manager.cancel()
+
+
+class YouTubeLoginStartPayload(BaseModel):
+    force: bool = False
+
+
+@app.post("/api/youtube-login/start")
+async def youtube_login_start(
+    payload: YouTubeLoginStartPayload | None = None,
+) -> dict[str, Any]:
+    """打开独立的本机浏览器 profile 登录 YouTube，成功后自动加密保存并关闭窗口。"""
+    return await youtube_login_manager.start(force=bool(payload and payload.force))
+
+
+@app.get("/api/youtube-login/status")
+async def youtube_login_status() -> dict[str, Any]:
+    return await youtube_login_manager.status()
+
+
+@app.post("/api/youtube-login/cancel")
+async def youtube_login_cancel() -> dict[str, Any]:
+    return await youtube_login_manager.cancel()
 
 
 # 视频容器后缀（可能带音轨、需要时提取）；纯音频后缀直接使用
@@ -3779,6 +3864,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
     fallback_notes: list[str] = []
     # except 分支靠它决定能不能套用平台文案，而 detect_source 自己就可能抛错（非 http 链接）
     source_kind = VideoSource.LOCAL
+    has_youtube_credentials = False
     # 通道报错里可能整段回显本次用的明文 Key，落盘前要换成掩码；
     # 放在 try 之外初始化，因为早期失败根本没走到 resolve_llm_credentials
     used_api_key = ""
@@ -3790,11 +3876,6 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
 
     try:
         raise_if_cancel_requested(task)
-        bili_cookie = (
-            request.bilibili_cookie.model_dump()
-            if request.bilibili_cookie
-            else config_store.load_bili_credentials()
-        )
         resume_task_id = task.get("resume_task_id")
         resume_dir = task_directory(resume_task_id) if resume_task_id else None
         # 字幕导入与「复用转录」共用这条缝：转录已经在盘上了，第 1~4 步整体跳过。
@@ -3813,7 +3894,33 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
         source_kind = (
             video_processor.detect_source(source_url) if source_url else VideoSource.LOCAL
         )
-        cookie = douyin_cookie if source_kind == VideoSource.DOUYIN else bili_cookie
+        bili_cookie: dict[str, Any] | None = None
+        youtube_cookie: dict[str, Any] | None = None
+        if source_kind == VideoSource.BILIBILI:
+            bili_cookie = (
+                request.bilibili_cookie.model_dump()
+                if request.bilibili_cookie
+                else config_store.load_bili_credentials()
+            )
+        elif source_kind == VideoSource.YOUTUBE:
+            if request.youtube_cookies:
+                normalized_yt, yt_meta = normalize_youtube_cookies_txt(request.youtube_cookies)
+                youtube_cookie = {
+                    "cookies_txt": normalized_yt,
+                    "source": "request",
+                    "has_login_cookies": yt_meta["has_login_cookies"],
+                }
+            else:
+                youtube_cookie = config_store.load_youtube_credentials()
+            has_youtube_credentials = bool(youtube_cookie)
+        if source_kind == VideoSource.DOUYIN:
+            cookie: dict[str, Any] | None = douyin_cookie
+        elif source_kind == VideoSource.YOUTUBE:
+            cookie = youtube_cookie
+        elif source_kind == VideoSource.BILIBILI:
+            cookie = bili_cookie
+        else:
+            cookie = None
         reused_transcript = load_transcript_result(transcript_dir) if transcript_dir else None
         requested_level = source_preference_level(
             request.source_preference, prefer_subtitles=request.prefer_subtitles
@@ -4289,7 +4396,7 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                     f"正在自动下载截图素材源（清晰度：{request.screenshot_quality}）"
                 )
                 await _start_shot_download(
-                    task_id, source_url, request.screenshot_quality, bili_cookie
+                    task_id, source_url, request.screenshot_quality, cookie
                 )
             else:
                 task["logs"].append("截图素材源已登记，可在结果区手动下载")
@@ -4344,7 +4451,11 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
                 warning=(
                     None
                     if is_local
-                    else _shot_quality_warning(actual_height, request.screenshot_quality)
+                    else _shot_quality_warning(
+                        actual_height,
+                        request.screenshot_quality,
+                        source_kind=source_kind,
+                    )
                 ),
             )
             if signature:
@@ -4498,7 +4609,10 @@ async def process_video_task(task_id: str, request: SummarizeRequest) -> None:
         # friendly_* 会原样返回底层文本，网关回显的明文 Key 就会跟着落进 task.json
         message = redact_secrets(
             friendly_task_error(
-                raw, source=source_kind, step_name=task.get("step_name", "")
+                raw,
+                source=source_kind,
+                step_name=task.get("step_name", ""),
+                has_youtube_credentials=has_youtube_credentials,
             ),
             used_api_key,
         )
@@ -4549,6 +4663,7 @@ def friendly_task_error(
     *,
     source: VideoSource | None = None,
     step_name: str = "",
+    has_youtube_credentials: bool = False,
 ) -> str:
     """把已知的平台限制错误转成对用户友好的提示。
 
@@ -4579,6 +4694,47 @@ def friendly_task_error(
             "B 站拒绝了本次请求（风控或访问凭据失效）。请在「B 站访问凭据」里点"
             "「重新扫码（换账号）」重新登录后重投链接；也可以稍等几分钟再试。"
         )
+    if source == VideoSource.YOUTUBE:
+        yt_reason = VideoProcessor.youtube_blocked_reason(message)
+        if yt_reason == "bot_check":
+            if has_youtube_credentials:
+                return (
+                    "YouTube 仍触发了机器人验证（当前已存登录态可能已过期/被轮换，或所在代理 IP 被风控）。"
+                    "请在左侧「YouTube 访问凭据」中点「重新登录（换账号）」或重新导入 cookies.txt，必要时切换代理节点后重试。"
+                )
+            return (
+                "YouTube 触发了风控（需要登录以证明不是机器人，常见于共享代理/机场 IP）。"
+                "请在左侧「YouTube 访问凭据」中点击「浏览器登录导入」或导入 cookies.txt 后重新提交；也可尝试切换代理节点。"
+            )
+        if yt_reason == "age_restricted":
+            return (
+                "该 YouTube 视频受年龄限制，需要登录账号后才能访问。"
+                "请在左侧「YouTube 访问凭据」中登录 YouTube 或导入 cookies.txt 后重试。"
+            )
+        if yt_reason == "members_only":
+            return (
+                "该 YouTube 视频仅限频道会员观看。如已加入该频道会员，"
+                "请在左侧「YouTube 访问凭据」中登录对应账号后重试。"
+            )
+        if yt_reason == "private_video":
+            return "该 YouTube 视频为私享视频，无权访问（或需登录有权限的账号）。"
+        if yt_reason == "rate_limit":
+            return "YouTube 暂时限制了当前 IP 的请求频率（HTTP 429）。请稍等片刻或切换代理节点后重试。"
+        if yt_reason == "forbidden":
+            if has_youtube_credentials:
+                return (
+                    "YouTube 拒绝了媒体流下载（HTTP 403）。可能是当前登录态已过期或代理节点受限，"
+                    "建议在「YouTube 访问凭据」中重新登录/重新导入 cookies.txt，或切换代理节点后重试。"
+                )
+            return (
+                "YouTube 拒绝了媒体流下载（HTTP 403）。可尝试在左侧「YouTube 访问凭据」中登录后重试，"
+                "或切换代理节点。"
+            )
+        if yt_reason == "format_unavailable":
+            return (
+                "未能从 YouTube 拿到可下载的音视频流（页面受限或格式不可用）。"
+                "请在左侧「YouTube 访问凭据」中登录后重试，或切换代理节点。"
+            )
     return message
 
 
