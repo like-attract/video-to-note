@@ -252,3 +252,34 @@ def test_apply_output_mode_delegates_screenshot_subfields() -> None:
     assert "toggleScreenshotSettings();" in body
     assert "screenshotIntervalField" not in body
     assert "screenshotQualityField" not in body
+
+
+def test_in_app_update_modal_is_wired() -> None:
+    """应用内一键更新弹窗必须接齐进度、报错、手动回退与强制检查入口。"""
+    for element_id in (
+        "appVersion",
+        "updateModal",
+        "updateProgressWrap",
+        "updateProgressBar",
+        "updateProgressText",
+        "updateError",
+        "updateAcceptBtn",
+        "updateOpenReleaseBtn",
+        "updateIgnoreBtn",
+        "updateCancelBtn",
+    ):
+        assert f'id="{element_id}"' in PAGE, f"更新弹窗缺少 {element_id}"
+    assert "/update/download" in SCRIPT
+    assert "/update/status" in SCRIPT
+    assert "/update/cancel" in SCRIPT
+    assert "/update/apply" in SCRIPT
+    assert "/update/ignore" in SCRIPT
+    assert "?force=1" in SCRIPT
+
+    # 回归 1.5.0 实测 bug：mergePrefs 必须保留 stored.update.ignored_version，
+    # 且 ignoreUpdateOffer 必须立刻 persistPrefs()（不能走防抖导致关窗丢写入）。
+    merge_body = SCRIPT.split("function mergePrefs(", 1)[1].split("\n}\n", 1)[0]
+    assert "stored.update" in merge_body and "ignored_version" in merge_body
+    ignore_body = SCRIPT.split("function ignoreUpdateOffer(", 1)[1].split("\n}\n", 1)[0]
+    assert "persistPrefs();" in ignore_body
+    assert "schedulePersist(" not in ignore_body

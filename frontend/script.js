@@ -362,7 +362,9 @@ bindListener('recentSelectAll', 'change', (event) => {
     bindListener('llmModel', 'change', handleModelChange);
     bindListener('llmTestBtn', 'click', testLlmConnection);
     bindListener('diagBtn', 'click', runDiagnostics);
+    bindListener('appVersion', 'click', () => runUpdateCheck({ force: true, manual: true }));
     bindListener('updateAcceptBtn', 'click', acceptUpdateOffer);
+    bindListener('updateOpenReleaseBtn', 'click', openUpdateReleasePage);
     bindListener('updateIgnoreBtn', 'click', ignoreUpdateOffer);
     bindListener('updateCancelBtn', 'click', dismissUpdateOffer);
     bindListener('asrAdviceParaformerBtn', 'click', () => chooseAsrAdviceModel('paraformer-zh'));
@@ -1040,6 +1042,11 @@ function mergePrefs(stored) {
                 model: String(record.model || '')
             };
         });
+    }
+    if (stored.update && typeof stored.update === 'object') {
+        if (typeof stored.update.ignored_version === 'string') {
+            next.update.ignored_version = stored.update.ignored_version;
+        }
     }
     return next;
 }
@@ -5315,42 +5322,384 @@ function renderDiagnostics(report, payload, healthVerdict) {
 }
 
 let updateOffer = null;
+let updatePollTimer = null;
+let updateJobState = 'idle';
+let updateRestarting = false;
 
-async function runStartupUpdateCheck() {
-    try {
-        const response = await fetchWithTimeout(`${API_BASE}/update/check`, {}, 10000);
-        const data = await readResponse(response, '检查更新失败');
-        if (!data.ok || !data.update_available) return;
-        const ignored = (prefs.update && prefs.update.ignored_version) || '';
-        if (ignored && ignored === data.latest_version) return;
-        updateOffer = data;
-        const notes = data.notes ? data.notes.trim().slice(0, 300) : '';
-        byId('updateBody').textContent = `发现新版本 ${data.latest_version}（当前 v${data.current_version}）。`
-            + (notes ? `\n\n更新内容（节选）：\n${notes}` : '')
-            + '\n\n确定更新会打开 GitHub 发布页，下载后替换本程序即可。';
-        byId('updateModal').hidden = false;
-    } catch {
-        // 启动自检失败不打扰：网络常态问题，托盘菜单里随时可以手动检查
+function stopUpdatePolling() {
+    if (updatePollTimer) {
+        window.clearTimeout(updatePollTimer);
+        updatePollTimer = null;
     }
 }
 
-function acceptUpdateOffer() {
-    byId('updateModal').hidden = true;
-    if (updateOffer && updateOffer.release_url) {
-        window.open(updateOffer.release_url, '_blank', 'noopener');
+function formatUpdateSpeed(bps) {
+    const value = Number(bps) || 0;
+    if (value <= 0) return '';
+    if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB/s`;
+    return `${Math.max(1, Math.round(value / 1024))} KB/s`;
+}
+
+function openUpdateReleasePage() {
+    const url = (updateOffer && updateOffer.release_url)
+        || 'https://github.com/like-attract/video-to-note/releases/latest';
+    window.open(url, '_blank', 'noopener');
+}
+
+function renderUpdateModal(offer, job = null) {
+    const notes = offer.notes ? offer.notes.trim().slice(0, 320) : '';
+    const canAuto = Boolean(offer.can_auto_update);
+    const assetSize = offer.asset && offer.asset.size ? `（约 ${formatBytes(offer.asset.size)}）` : '';
+    const stagedReady = Boolean(
+        canAuto && offer.staged_version && offer.staged_version === offer.latest_version
+    );
+    const state = (job && job.state) || (stagedReady ? 'ready' : 'idle');
+    updateJobState = state;
+
+    let footerHint = '';
+    if (canAuto) {
+        footerHint = state === 'ready'
+            ? '\n\n新版本安装包已下载并校验完成，点击「立即重启更新」即可原地替换并自动重启。'
+            : `\n\n点击「立即更新」将在应用内下载${assetSize}并校验 SHA-256，完成后重启生效；数据与密钥保存在 workspace/ 中不会丢失。`;
+    } else {
+        const reason = offer.auto_update_reason || '点击按钮会打开 GitHub 发布页，下载压缩包解压后替换程序即可。';
+        footerHint = `\n\n${reason}`;
     }
+
+    byId('updateTitle').textContent = state === 'ready' ? '新版本已就绪' : '发现新版本';
+    byId('updateBody').textContent = `发现新版本 ${offer.latest_version}（当前 v${offer.current_version}）。`
+        + (notes ? `\n\n更新内容（节选）：\n${notes}` : '')
+        + footerHint;
+
+    const progressWrap = byId('updateProgressWrap');
+    const bar = byId('updateProgressBar');
+    const text = byId('updateProgressText');
+    const errorBox = byId('updateError');
+    const acceptBtn = byId('updateAcceptBtn');
+    const releaseBtn = byId('updateOpenReleaseBtn');
+    const ignoreBtn = byId('updateIgnoreBtn');
+    const cancelBtn = byId('updateCancelBtn');
+
+    errorBox.hidden = true;
+    errorBox.textContent = '';
+
+    const activeDownload = state === 'downloading' || state === 'verifying' || state === 'extracting';
+    const busyRestart = state === 'applying' || state === 'restarting' || updateRestarting;
+
+    if (activeDownload || state === 'ready' || busyRestart || (state === 'cancelled' && job && job.message)) {
+        progressWrap.hidden = false;
+        if (state === 'downloading') {
+            const total = Number(job && job.total) || 0;
+            const downloaded = Number(job && job.downloaded) || 0;
+            if (total > 0) {
+                const pct = Math.min(100, Math.round((downloaded / total) * 100));
+                bar.classList.remove('is-indeterminate');
+                bar.style.width = `${pct}%`;
+                const speed = formatUpdateSpeed(job.speed_bps);
+                text.textContent = `正在下载 ${job.asset_name || '更新包'}：${formatBytes(downloaded)} / ${formatBytes(total)}（${pct}%）`
+                    + (speed ? ` · ${speed}` : '');
+            } else {
+                bar.classList.add('is-indeterminate');
+                text.textContent = (job && job.message) || '正在下载更新包…';
+            }
+        } else if (state === 'verifying' || state === 'extracting' || busyRestart) {
+            bar.classList.add('is-indeterminate');
+            text.textContent = (job && job.message) || '正在处理更新…';
+        } else if (state === 'ready') {
+            bar.classList.remove('is-indeterminate');
+            bar.style.width = '100%';
+            text.textContent = (job && job.message) || `新版本 ${offer.latest_version} 已就绪，点击「立即重启更新」即可切换。`;
+        } else {
+            bar.classList.remove('is-indeterminate');
+            bar.style.width = `${Math.min(100, Number(job && job.percent) || 0)}%`;
+            text.textContent = job.message;
+        }
+    } else {
+        progressWrap.hidden = true;
+        bar.classList.remove('is-indeterminate');
+        bar.style.width = '0%';
+        text.textContent = '';
+    }
+
+    if (state === 'error' && job && job.error) {
+        errorBox.textContent = job.error;
+        errorBox.hidden = false;
+    }
+
+    if (!canAuto) {
+        acceptBtn.textContent = '打开 Release 页面';
+        acceptBtn.disabled = false;
+        releaseBtn.hidden = true;
+        ignoreBtn.hidden = false;
+        ignoreBtn.disabled = false;
+        cancelBtn.textContent = '稍后再说';
+        cancelBtn.disabled = false;
+        return;
+    }
+
+    releaseBtn.hidden = false;
+    releaseBtn.disabled = busyRestart;
+    if (busyRestart) {
+        acceptBtn.textContent = '正在重启…';
+        acceptBtn.disabled = true;
+        ignoreBtn.hidden = true;
+        cancelBtn.textContent = '稍后再说';
+        cancelBtn.disabled = true;
+    } else if (activeDownload) {
+        acceptBtn.textContent = state === 'downloading'
+            ? '下载中…'
+            : (state === 'verifying' ? '校验中…' : '解压中…');
+        acceptBtn.disabled = true;
+        ignoreBtn.hidden = true;
+        cancelBtn.textContent = '取消下载';
+        cancelBtn.disabled = false;
+    } else if (state === 'ready') {
+        acceptBtn.textContent = '立即重启更新';
+        acceptBtn.disabled = false;
+        ignoreBtn.hidden = true;
+        cancelBtn.textContent = '稍后再说';
+        cancelBtn.disabled = false;
+    } else if (state === 'error') {
+        acceptBtn.textContent = '重试下载';
+        acceptBtn.disabled = false;
+        ignoreBtn.hidden = false;
+        ignoreBtn.disabled = false;
+        cancelBtn.textContent = '关闭';
+        cancelBtn.disabled = false;
+    } else if (state === 'cancelled') {
+        acceptBtn.textContent = '继续下载';
+        acceptBtn.disabled = false;
+        ignoreBtn.hidden = false;
+        ignoreBtn.disabled = false;
+        cancelBtn.textContent = '关闭';
+        cancelBtn.disabled = false;
+    } else {
+        acceptBtn.textContent = '立即更新';
+        acceptBtn.disabled = false;
+        ignoreBtn.hidden = false;
+        ignoreBtn.disabled = false;
+        cancelBtn.textContent = '稍后再说';
+        cancelBtn.disabled = false;
+    }
+}
+
+async function fetchUpdateStatus() {
+    try {
+        const response = await fetchWithTimeout(`${API_BASE}/update/status`, {}, 5000);
+        if (!response.ok) return null;
+        return await response.json();
+    } catch {
+        return null;
+    }
+}
+
+async function runStartupUpdateCheck() {
+    await runUpdateCheck({ force: false, manual: false });
+}
+
+async function runUpdateCheck({ force = false, manual = false } = {}) {
+    try {
+        if (manual) {
+            showToast('正在检查更新…', 'info');
+        }
+        const query = force ? '?force=1' : '';
+        const response = await fetchWithTimeout(`${API_BASE}/update/check${query}`, {}, 10000);
+        const data = await readResponse(response, '检查更新失败');
+        if (!data.ok) {
+            if (manual) showToast(data.error || '检查更新失败，请稍后重试', 'error');
+            return;
+        }
+        if (!data.update_available) {
+            if (manual) showToast(`当前已是最新版本（v${data.current_version}）`, 'info');
+            return;
+        }
+        const job = await fetchUpdateStatus();
+        const activeOrReady = job && ['downloading', 'verifying', 'extracting', 'ready'].includes(job.state);
+        const ignoredLocal = (prefs.update && prefs.update.ignored_version) || '';
+        const ignoredServer = typeof data.ignored_version === 'string' ? data.ignored_version : '';
+        const isIgnored = Boolean(
+            (ignoredLocal && ignoredLocal === data.latest_version)
+            || (ignoredServer && ignoredServer === data.latest_version)
+        );
+        if (!manual && !activeOrReady && isIgnored) return;
+
+        updateOffer = data;
+        renderUpdateModal(data, job);
+        byId('updateModal').hidden = false;
+        if (job && ['downloading', 'verifying', 'extracting'].includes(job.state)) {
+            scheduleUpdateStatusPoll();
+        }
+    } catch (error) {
+        if (manual) {
+            showToast(error.message || '检查更新失败，请稍后重试', 'error');
+        }
+    }
+}
+
+function scheduleUpdateStatusPoll() {
+    stopUpdatePolling();
+    updatePollTimer = window.setTimeout(async () => {
+        if (!updateOffer || updateRestarting) return;
+        const job = await fetchUpdateStatus();
+        if (!job) {
+            scheduleUpdateStatusPoll();
+            return;
+        }
+        renderUpdateModal(updateOffer, job);
+        if (['downloading', 'verifying', 'extracting'].includes(job.state)) {
+            scheduleUpdateStatusPoll();
+        } else {
+            stopUpdatePolling();
+        }
+    }, 600);
+}
+
+async function startInAppUpdateDownload() {
+    if (!updateOffer) return;
+    byId('updateError').hidden = true;
+    renderUpdateModal(updateOffer, {
+        state: 'downloading',
+        asset_name: updateOffer.asset ? updateOffer.asset.name : '',
+        downloaded: 0,
+        total: updateOffer.asset ? updateOffer.asset.size : 0,
+        message: '正在启动更新下载…',
+    });
+    try {
+        const response = await fetchWithTimeout(`${API_BASE}/update/download`, { method: 'POST' }, 15000);
+        const job = await readResponse(response, '启动更新下载失败');
+        renderUpdateModal(updateOffer, job);
+        if (['downloading', 'verifying', 'extracting'].includes(job.state)) {
+            scheduleUpdateStatusPoll();
+        }
+    } catch (error) {
+        renderUpdateModal(updateOffer, {
+            state: 'error',
+            error: error.message || '启动更新下载失败，可点击「查看 Release 页」手动下载。',
+        });
+    }
+}
+
+async function waitForRestartedVersion(oldVersion, targetVersion) {
+    const deadline = Date.now() + 35000;
+    while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        try {
+            const response = await fetchWithTimeout(`${API_BASE}/health`, { cache: 'no-store' }, 2500);
+            if (!response.ok) continue;
+            const health = await response.json();
+            if (health && health.status === 'ok' && health.version && health.version !== oldVersion) {
+                showToast(`已更新到 v${health.version}，正在刷新页面…`, 'info');
+                window.setTimeout(() => window.location.reload(), 300);
+                return;
+            }
+        } catch {
+            // 重启切换瞬间端口短暂关闭属正常现象，继续等新版本拉起
+        }
+    }
+    updateRestarting = false;
+    const errorBox = byId('updateError');
+    errorBox.textContent = `已替换到 ${targetVersion}，但页面暂未自动重连。请手动刷新页面，或重新双击 VideoToNo.exe 启动。`;
+    errorBox.hidden = false;
+    byId('updateCancelBtn').disabled = false;
+    byId('updateOpenReleaseBtn').disabled = false;
+}
+
+async function applyStagedUpdate() {
+    if (!updateOffer || updateRestarting) return;
+    const oldVersion = updateOffer.current_version;
+    const targetVersion = updateOffer.latest_version;
+    byId('updateError').hidden = true;
+    renderUpdateModal(updateOffer, {
+        state: 'applying',
+        message: '正在替换程序文件并准备重启…',
+    });
+    try {
+        const response = await fetchWithTimeout(`${API_BASE}/update/apply`, { method: 'POST' }, 30000);
+        const result = await readResponse(response, '应用更新失败');
+        if (result.restarting) {
+            updateRestarting = true;
+            renderUpdateModal(updateOffer, {
+                state: 'restarting',
+                message: `已完成替换，正在重启 VideoToNo 并切换到 ${targetVersion}，请稍候…`,
+            });
+            await waitForRestartedVersion(oldVersion, targetVersion);
+        } else {
+            renderUpdateModal(updateOffer, {
+                state: 'ready',
+                message: result.message || '新版本已替换完成，请手动重新启动 VideoToNo。',
+            });
+        }
+    } catch (error) {
+        // 若因当前有运行中任务被 409 拦截，保持 ready 状态让用户任务完成后直接再点一次
+        const job = await fetchUpdateStatus();
+        const nextState = job && job.staged_version ? 'ready' : 'error';
+        renderUpdateModal(updateOffer, {
+            ...(job || {}),
+            state: nextState,
+            error: error.message || '替换程序文件失败，可点击「查看 Release 页」手动更新。',
+        });
+        const errorBox = byId('updateError');
+        errorBox.textContent = error.message || '替换程序文件失败，可点击「查看 Release 页」手动更新。';
+        errorBox.hidden = false;
+    }
+}
+
+async function acceptUpdateOffer() {
+    if (!updateOffer) return;
+    if (!updateOffer.can_auto_update) {
+        byId('updateModal').hidden = true;
+        openUpdateReleasePage();
+        return;
+    }
+    if (updateJobState === 'ready') {
+        await applyStagedUpdate();
+        return;
+    }
+    await startInAppUpdateDownload();
 }
 
 function ignoreUpdateOffer() {
+    stopUpdatePolling();
     if (updateOffer && updateOffer.latest_version) {
+        const version = updateOffer.latest_version;
         prefs.update = prefs.update || {};
-        prefs.update.ignored_version = updateOffer.latest_version;
-        schedulePersist(persistPrefs);
+        prefs.update.ignored_version = version;
+        // 立刻同步写 localStorage（不用防抖），避免点完立刻关窗丢记录；
+        // 同时写进后端 workspace/_updates/prefs.json，换端口（8000→8001）或换浏览器也不失效。
+        persistPrefs();
+        fetchWithTimeout(
+            `${API_BASE}/update/ignore`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ version }),
+            },
+            5000
+        ).catch(() => {});
     }
     byId('updateModal').hidden = true;
 }
 
-function dismissUpdateOffer() {
+async function dismissUpdateOffer() {
+    if (updateRestarting) return;
+    if (['downloading', 'verifying', 'extracting'].includes(updateJobState)) {
+        stopUpdatePolling();
+        try {
+            const response = await fetchWithTimeout(`${API_BASE}/update/cancel`, { method: 'POST' }, 5000);
+            const job = await readResponse(response, '取消下载失败');
+            if (updateOffer) {
+                renderUpdateModal(updateOffer, {
+                    ...job,
+                    state: 'cancelled',
+                    message: job.message || '已取消下载（已保留断点，下次可续传）。',
+                });
+            }
+        } catch {
+            byId('updateModal').hidden = true;
+        }
+        return;
+    }
+    stopUpdatePolling();
     byId('updateModal').hidden = true;
 }
 

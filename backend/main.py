@@ -71,6 +71,7 @@ from pydantic import BaseModel, Field, SecretStr, model_validator
 from . import paraformer_asr, secret_box
 from . import asr_process
 from . import online_asr
+from . import self_update
 from . import update_check
 from .config_store import (
     BiliCredentialsUnavailable,
@@ -857,6 +858,19 @@ def notify_task(title: str, message: str) -> None:
             pass
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+# 应用内自更新完成替换后由启动器接管重启：先回 HTTP 200 再拉起新进程并退出旧实例。
+_app_restart_hook: Callable[[Path, bool], None] | None = None
+
+
+def register_app_restart(callback: Callable[[Path, bool], None]) -> None:
+    """注册应用重启回调：callback(exe_path, open_browser)。"""
+    global _app_restart_hook
+    _app_restart_hook = callback
+
+
+self_update_manager = self_update.SelfUpdateManager(lambda: WORKSPACE_DIR)
 
 
 def normalize_source_url(value: str) -> str:
@@ -3238,13 +3252,143 @@ async def health_check() -> dict[str, Any]:
 
 
 @app.get("/api/update/check")
-async def check_app_update() -> dict[str, Any]:
-    """启动自检用：对比 GitHub 最新 Release；连不上也回 200，前端静默不提示。
+async def check_app_update(force: bool = False) -> dict[str, Any]:
+    """启动自检与手动检查更新：对比 GitHub 最新 Release；连不上也回 200，前端静默不提示。
+
+    默认启用本地冷却缓存（12 小时），降低未认证 GitHub API 60 次/小时的限流风险；
+    用户手动点击版本号检查时带 `force=1` 绕过缓存。
 
     这里故意沿用系统代理的默认行为（与 CDP 那两处相反）：GitHub 恰恰是
     常需要代理才够得着的地址，代理在场就该用。
     """
-    return await asyncio.to_thread(update_check.check_summary, app.version)
+    summary = await asyncio.to_thread(
+        update_check.check_summary,
+        app.version,
+        cache_path=self_update_manager.check_cache_path(),
+        force=force,
+    )
+    cap = self_update.update_capability()
+    asset = summary.get("asset") if isinstance(summary.get("asset"), dict) else None
+    has_zip_asset = bool(asset and asset.get("url"))
+    if cap["supported"] and has_zip_asset:
+        can_auto = True
+        auto_reason = ""
+    elif not cap["supported"]:
+        can_auto = False
+        auto_reason = cap["reason"]
+    else:
+        can_auto = False
+        auto_reason = "最新版本未提供 Windows zip 便携包，请前往 Release 页面手动更新。"
+
+    staged = self_update_manager.load_staged(verify_hash=False)
+    staged_version = ""
+    if staged is not None:
+        candidate = str(staged.get("version") or "")
+        if update_check.version_tuple(candidate) > update_check.version_tuple(app.version):
+            staged_version = candidate
+
+    summary["can_auto_update"] = can_auto
+    summary["auto_update_reason"] = auto_reason
+    summary["staged_version"] = staged_version
+    summary["ignored_version"] = self_update_manager.get_ignored_version()
+    summary["has_active_task"] = has_active_task()
+    return summary
+
+
+class UpdateIgnoreRequest(BaseModel):
+    version: str = Field(default="", max_length=64)
+
+
+@app.post("/api/update/ignore")
+async def ignore_app_update(payload: UpdateIgnoreRequest) -> dict[str, Any]:
+    """把「忽略本次更新」的版本号持久化到 workspace/_updates/prefs.json，跨端口/浏览器不丢失。"""
+    ignored = self_update_manager.set_ignored_version(payload.version)
+    return {"ok": True, "ignored_version": ignored}
+
+
+@app.get("/api/update/status")
+async def get_update_status() -> dict[str, Any]:
+    """查询应用内更新的当前下载/校验/就绪进度。"""
+    return self_update_manager.status(
+        current_version=app.version,
+        has_active_task=has_active_task(),
+    )
+
+
+@app.post("/api/update/download")
+async def start_update_download() -> dict[str, Any]:
+    """开始（或复用正在运行的）应用内后台下载；只下载经 GitHub Release API 核实过的资产。"""
+    summary = await asyncio.to_thread(
+        update_check.check_summary,
+        app.version,
+        cache_path=self_update_manager.check_cache_path(),
+        force=False,
+    )
+    if (
+        not summary.get("ok")
+        or not summary.get("update_available")
+        or not isinstance(summary.get("asset"), dict)
+    ):
+        summary = await asyncio.to_thread(
+            update_check.check_summary,
+            app.version,
+            cache_path=self_update_manager.check_cache_path(),
+            force=True,
+        )
+    try:
+        return self_update_manager.start_download(summary, app.version)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/update/cancel")
+async def cancel_update_download() -> dict[str, Any]:
+    """取消正在进行的应用内更新下载（保留 .part 断点以便续传）。"""
+    self_update_manager.cancel_download()
+    return self_update_manager.status(
+        current_version=app.version,
+        has_active_task=has_active_task(),
+    )
+
+
+@app.post("/api/update/apply")
+async def apply_staged_update() -> dict[str, Any]:
+    """替换当前便携版 VideoToNo.exe 并交由启动器重启切换新版本。"""
+    try:
+        result = await asyncio.to_thread(
+            self_update_manager.apply_staged,
+            has_active_task=has_active_task(),
+        )
+    except self_update.UpdateApplyBlockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"替换程序文件失败：{exc}（可能被安全软件拦截，请前往 Release 页面手动更新）",
+        ) from exc
+
+    restart_hook = _app_restart_hook
+    if restart_hook is None:
+        return {
+            **result,
+            "restarting": False,
+            "message": "新版本已替换完成，请手动重新启动 VideoToNo。",
+        }
+
+    exe_path = Path(result["exe_path"])
+
+    def _trigger_restart() -> None:
+        try:
+            restart_hook(exe_path, False)
+        except Exception:
+            pass
+
+    timer = threading.Timer(0.4, _trigger_restart)
+    timer.daemon = True
+    timer.start()
+    return result
 
 
 def _tcp_reachable(host: str, port: int, timeout: float = 1.0) -> bool:

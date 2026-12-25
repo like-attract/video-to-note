@@ -181,6 +181,106 @@ def read_headless_options(argv: list[str]) -> tuple[bool, float]:
     return headless, limit
 
 
+def read_restart_options(argv: list[str]) -> tuple[int, bool]:
+    """取自更新重启参数：`--wait-pid <pid>` 与 `--no-browser`。"""
+    wait_pid = 0
+    if "--wait-pid" in argv:
+        index = argv.index("--wait-pid") + 1
+        try:
+            wait_pid = max(0, int(argv[index]))
+        except (IndexError, ValueError):
+            wait_pid = 0
+    no_browser = "--no-browser" in argv
+    return wait_pid, no_browser
+
+
+def wait_for_pid_exit(pid: int, timeout: float = 20.0) -> bool:
+    """等待旧实例退出，确保端口与 `.old` 文件锁释放后再启动新版本。"""
+    if pid <= 0 or pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        import ctypes
+
+        synchronize = 0x00100000
+        handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, int(pid))
+        if not handle:
+            return True
+        try:
+            wait_ms = int(max(timeout, 0.1) * 1000)
+            result = ctypes.windll.kernel32.WaitForSingleObject(handle, wait_ms)
+            if result == 0:
+                time.sleep(0.25)
+                return True
+            return False
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+
+    deadline = time.monotonic() + max(timeout, 0.1)
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            time.sleep(0.1)
+            return True
+        except PermissionError:
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def clean_pyinstaller_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """构造干净子进程环境，确保新拉起的 onefile exe 解压自己的新包而不复用旧 `_MEI*`。"""
+    env = dict(os.environ if base_env is None else base_env)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    env.pop("_MEIPASS2", None)
+    env.pop("VIDEOTONOTES_HEADLESS", None)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        try:
+            meipass_norm = os.path.normcase(str(Path(meipass).resolve()))
+        except OSError:
+            meipass_norm = os.path.normcase(str(meipass))
+        raw_path = env.get("PATH", "")
+        if raw_path:
+            kept = [
+                entry
+                for entry in raw_path.split(os.pathsep)
+                if entry and os.path.normcase(entry.rstrip("\\/")) != meipass_norm.rstrip("\\/")
+            ]
+            env["PATH"] = os.pathsep.join(kept)
+        for key in ("TCL_LIBRARY", "TK_LIBRARY", "SSL_CERT_FILE"):
+            val = env.get(key)
+            if val and os.path.normcase(val).startswith(meipass_norm):
+                env.pop(key, None)
+    return env
+
+
+def launch_restarted_app(
+    exe_path: Path,
+    wait_pid: int,
+    *,
+    open_browser: bool = False,
+) -> subprocess.Popen[Any]:
+    """脱离当前进程拉起替换后的新版本 exe，等待当前 PID 退出后接管原端口。"""
+    cmd = [str(exe_path), "--wait-pid", str(wait_pid)]
+    if not open_browser:
+        cmd.append("--no-browser")
+    kwargs: dict[str, Any] = {
+        "cwd": str(exe_path.parent),
+        "env": clean_pyinstaller_env(),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    return subprocess.Popen(cmd, **kwargs)
+
+
 def backend_activity() -> tuple[float, bool]:
     """读后端自己记的"距上次本机请求多久"与"有没有在建任务"。"""
     from backend import main as backend_main
@@ -424,15 +524,24 @@ def run_tray(url: str, workspace: Path, server: Any) -> int:
         pystray.MenuItem("退出", on_quit),
     )
     icon = pystray.Icon("videotono", tray_icon_image(), f"{APP_NAME} · {url}", menu)
-    # 任务结果通知：把 backend 的完成/失败事件接到托盘气泡（Windows 通知）
+    # 任务结果通知与自更新重启交接：把托盘气泡与重启回调接进 backend
     try:
         from backend import main as backend_main
 
         backend_main.register_task_notify(
             lambda title, message: icon.notify(message, f"VideoToNo · {title}")
         )
+
+        def on_restart(exe_path: Path, open_browser: bool = False) -> None:
+            try:
+                launch_restarted_app(Path(exe_path), os.getpid(), open_browser=open_browser)
+            finally:
+                server.should_exit = True
+                icon.stop()
+
+        backend_main.register_app_restart(on_restart)
     except Exception:
-        pass  # 通知注册失败不影响服务
+        pass  # 回调注册失败不影响服务
     icon.run()
     return 0
 
@@ -450,46 +559,71 @@ def main() -> int:
         return child_main()
     configure_runtime_dirs()
     headless, idle_limit = read_headless_options(sys.argv[1:])
-    workspace = Path(os.environ["VIDEOTONOTES_WORKSPACE"])
-    # 无头模式没有界面可开，环境变量也不必用户操心
-    no_browser = os.environ.get("VIDEOTONOTES_NO_BROWSER") == "1" or headless
+    wait_pid, no_browser_flag = read_restart_options(sys.argv[1:])
+    if wait_pid > 0:
+        wait_for_pid_exit(wait_pid)
+    if is_frozen():
+        try:
+            from backend import self_update
 
+            self_update.cleanup_old_executables(base_dir(), Path(sys.executable).resolve().name)
+        except Exception:
+            pass
+    prev_headless = os.environ.get("VIDEOTONOTES_HEADLESS")
+    if headless:
+        os.environ["VIDEOTONOTES_HEADLESS"] = "1"
+    else:
+        os.environ.pop("VIDEOTONOTES_HEADLESS", None)
     try:
-        port = find_available_port()
-    except RuntimeError as error:
-        show_error(str(error))
-        return 1
+        workspace = Path(os.environ["VIDEOTONOTES_WORKSPACE"])
+        # 无头模式或自更新重启（已有浏览器标签自动刷新）不重复开新标签
+        no_browser = (
+            os.environ.get("VIDEOTONOTES_NO_BROWSER") == "1"
+            or headless
+            or no_browser_flag
+        )
 
-    url = f"http://127.0.0.1:{port}"
-
-    if server_alive(url, mode=RUN_MODE, version=VERSION):
-        # 同模式服务已在运行，直接打开界面
-        if not no_browser:
-            webbrowser.open(url)
-        return 0
-
-    if not is_frozen():
-        if headless:
-            return run_headless(url, workspace, port, idle_limit)
-        return run_console(url, workspace, port)
-
-    # ---- 打包模式 ----
-    log_path = setup_file_logging(workspace)
-    try:
-        server, _ = start_server(port)
-        if not wait_healthy(url, mode=RUN_MODE, version=VERSION):
-            server.should_exit = True
-            show_error(f"服务启动超时，请查看日志：{log_path}")
+        try:
+            port = find_available_port()
+        except RuntimeError as error:
+            show_error(str(error))
             return 1
-        if headless:
-            print(f"VideoToNo v{VERSION} 无头启动: {url}", flush=True)
-            return idle_watchdog(server, idle_limit)
-        if not no_browser:
-            webbrowser.open(url)
-        return run_tray(url, workspace, server)
-    except Exception as error:
-        show_error(f"启动失败：{error}\n日志：{log_path}")
-        return 1
+
+        url = f"http://127.0.0.1:{port}"
+
+        if server_alive(url, mode=RUN_MODE, version=VERSION):
+            # 同模式服务已在运行，直接打开界面
+            if not no_browser:
+                webbrowser.open(url)
+            return 0
+
+        if not is_frozen():
+            if headless:
+                return run_headless(url, workspace, port, idle_limit)
+            return run_console(url, workspace, port)
+
+        # ---- 打包模式 ----
+        log_path = setup_file_logging(workspace)
+        try:
+            server, _ = start_server(port)
+            if not wait_healthy(url, mode=RUN_MODE, version=VERSION):
+                server.should_exit = True
+                show_error(f"服务启动超时，请查看日志：{log_path}")
+                return 1
+            if headless:
+                print(f"VideoToNo v{VERSION} 无头启动: {url}", flush=True)
+                return idle_watchdog(server, idle_limit)
+            if not no_browser:
+                webbrowser.open(url)
+            return run_tray(url, workspace, server)
+        except Exception as error:
+            show_error(f"启动失败：{error}\n日志：{log_path}")
+            return 1
+    finally:
+        if prev_headless is None:
+            os.environ.pop("VIDEOTONOTES_HEADLESS", None)
+        else:
+            os.environ["VIDEOTONOTES_HEADLESS"] = prev_headless
 
 
 if __name__ == "__main__":
