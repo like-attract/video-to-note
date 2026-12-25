@@ -10,7 +10,7 @@
     <title>VideoToNo - 本地视频笔记</title>
     <link rel="icon" href="/favicon.ico">
     <script src="theme-bootstrap.js"></script>
-    <link rel="stylesheet" href="style.css?v=20261215-1">
+    <link rel="stylesheet" href="style.css?v=20261225-1">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
     <script src="vendor/marked-18.0.9.umd.js"></script>
     <script src="vendor/dompurify-3.4.13.min.js"></script>
@@ -23,7 +23,7 @@
         <div class="brand">
             <img class="brand-mark" src="/icon.png" alt="" aria-hidden="true" width="40" height="40">
             <div class="brand-text">
-                <h1>VideoToNo <span id="appVersion" class="app-version">v1.5.2</span></h1>
+                <h1>VideoToNo <button id="appVersion" class="app-version" type="button" title="点击检查更新">v1.5.3</button></h1>
                 <p>个人本地视频笔记工具</p>
             </div>
             <button id="sidebarToggleBtn" class="sidebar-toggle" type="button" aria-expanded="true" title="收起配置栏">
@@ -220,6 +220,28 @@
             </label>
         </details>
 
+        <details id="youtubeCredentialsSection" class="config-section collapsible-section">
+            <summary>YouTube 访问凭据（可选）</summary>
+            <p class="section-note">公开访问正常时无需填写；若触发「需要登录以证明不是机器人」风控或年龄限制，可通过独立浏览器登录，或导入浏览器扩展导出的 Netscape <code>cookies.txt</code>。凭据会加密存进本机（仅保留 youtube/google 域名条目），不写入浏览器存储。</p>
+            <div class="bili-login-row">
+                <button id="youtubeLoginBtn" class="button secondary" type="button">浏览器登录导入</button>
+                <button id="youtubeReloginBtn" class="button ghost" type="button" title="清除独立浏览器里的旧登录态，重新打开窗口登录">重新登录（换账号）</button>
+                <button id="youtubeLoginCancelBtn" class="button ghost" type="button" hidden>取消</button>
+                <button id="youtubeClearSavedBtn" class="button ghost" type="button" hidden>清除本机凭据</button>
+                <span id="youtubeLoginStatus" class="bili-login-status"></span>
+            </div>
+            <p class="section-note" id="youtubeSavedState" hidden></p>
+            <div class="bili-login-row">
+                <button id="youtubeCookieFileBtn" class="button ghost compact-button" type="button">选择 cookies.txt 文件</button>
+                <input type="file" id="youtubeCookieFile" accept=".txt,text/plain" hidden>
+                <button id="youtubeSaveCookiesBtn" class="button ghost compact-button" type="button">保存下方 cookies.txt 到本机</button>
+            </div>
+            <label class="field">
+                <span>手动粘贴 cookies.txt（Netscape 格式）</span>
+                <textarea id="youtubeCookiesInput" class="cookies-textarea" rows="3" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;..."></textarea>
+            </label>
+        </details>
+
         <details id="mcpSection" class="config-section mcp-section collapsible-section">
             <summary>让 agent 接入（MCP）</summary>
             <p class="section-note">本程序内置 MCP 服务器：在 WorkBuddy、DSH、Codex、Cherry Studio 这类客户端里填下面的地址，就能让你的 agent 直接把视频转成字幕稿或笔记。任务仍在这台机器上跑，请先让本程序开着。</p>
@@ -323,7 +345,7 @@
                 </label>
                 <label id="urlField" class="field source-input-field">
                     <span class="sr-only">视频链接</span>
-                    <input type="url" id="videoUrl" placeholder="粘贴 B 站或抖音视频链接，也支持分享文本">
+                    <input type="url" id="videoUrl" placeholder="粘贴 B 站、YouTube 或抖音视频链接，也支持分享文本">
                 </label>
                 <label id="fileField" class="file-picker" hidden>
                     <input type="file" id="localFile" accept="video/*,audio/*">
@@ -358,6 +380,8 @@
                     <button id="biliHintScanBtn" class="button secondary" type="button">扫码登录导入</button>
                     <button id="biliHintManualBtn" class="button ghost" type="button">去填写</button>
                     <button id="douyinLoginBtn" class="button secondary" type="button" hidden>打开抖音浏览器</button>
+                    <button id="youtubeHintLoginBtn" class="button secondary" type="button" hidden>浏览器登录</button>
+                    <button id="youtubeHintImportBtn" class="button ghost" type="button" hidden>导入 cookies.txt</button>
                     <span id="douyinLoginStatus" class="bili-login-status"></span>
                     <button id="biliHintDismissBtn" class="hint-dismiss" type="button" title="忽略，本次会话不再提醒">✕</button>
                 </div>
@@ -373,7 +397,7 @@
                 </div>
             </div>
             <div class="source-meta">
-                <span id="fileInfo">支持 B 站/抖音等视频链接与最大 2 GB 的本地视频</span>
+                <span id="fileInfo">支持 B 站/YouTube/抖音等视频链接与最大 2 GB 的本地视频</span>
                 <span>处理在本机后端完成</span>
             </div>
         </section>
@@ -517,10 +541,18 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="updateTitle">
         <h3 id="updateTitle">发现新版本</h3>
         <p id="updateBody" class="update-body"></p>
+        <div id="updateProgressWrap" class="model-download-progress" hidden>
+            <div class="download-progress-track">
+                <div id="updateProgressBar" class="download-progress-bar"></div>
+            </div>
+            <p id="updateProgressText" class="model-download-progress-text"></p>
+        </div>
+        <p id="updateError" class="model-download-error" hidden></p>
         <div class="modal-actions">
-            <button id="updateAcceptBtn" class="button" type="button">确定更新</button>
+            <button id="updateAcceptBtn" class="button" type="button">立即更新</button>
+            <button id="updateOpenReleaseBtn" class="button ghost" type="button" hidden>查看 Release 页</button>
             <button id="updateIgnoreBtn" class="button ghost" type="button">忽略本次更新</button>
-            <button id="updateCancelBtn" class="button ghost" type="button">取消</button>
+            <button id="updateCancelBtn" class="button ghost" type="button">稍后再说</button>
         </div>
     </div>
 </div>
@@ -575,7 +607,7 @@
 </div>
 
 <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-<script src="script.js?v=20261215-1"></script>
+<script src="script.js?v=20261225-2"></script>
 </body>
 </html>
 

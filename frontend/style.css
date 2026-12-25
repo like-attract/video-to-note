@@ -139,7 +139,19 @@ button, select { cursor: pointer; }
 .brand h1, .brand p, .workspace-header h2, .workspace-header p, .section-heading h3,
 .config-section h2, .section-note, .sidebar-actions p, .pipeline-note small, .error-panel p { margin: 0; }
 .brand h1 { font-size: 17px; letter-spacing: 0; }
-.app-version { color: var(--text-muted); font-size: 11px; font-weight: 600; }
+.app-version {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font: 600 11px/1.2 inherit;
+    cursor: pointer;
+    vertical-align: middle;
+}
+.app-version:hover { color: var(--text-soft); background: var(--surface-soft); }
 .brand p { margin-top: 3px; color: var(--text-muted); font-size: 12px; }
 .brand-text { min-width: 0; flex: 1; }
 
@@ -240,6 +252,17 @@ button, select { cursor: pointer; }
 .bili-login-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .bili-login-row .button { min-height: 32px; padding: 5px 12px; font-size: 12px; }
 .bili-login-status { min-width: 0; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.cookies-textarea {
+    width: 100%;
+    min-height: 70px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+    resize: vertical;
+}
 
 .hint-bar {
     display: flex;

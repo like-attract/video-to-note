@@ -1,7 +1,8 @@
 ﻿param(
     [string]$Python = "",
     [switch]$SkipInstall,
-    [switch]$SkipModelFetch
+    [switch]$SkipModelFetch,
+    [switch]$SkipQuickJsFetch
 )
 
 $ErrorActionPreference = "Stop"
@@ -46,6 +47,16 @@ if (-not $SkipModelFetch) {
 }
 & $Python (Join-Path $projectRoot "scripts\fetch_embedding_model.py") --check
 if ($LASTEXITCODE -ne 0) { throw "缺少内置句向量模型：models\bge-small-zh-v1.5" }
+
+# 内置轻量 JS 运行时（QuickJS-ng，约 1.8MB）不入库，打包前拉到 bin\qjs.exe。
+# 没装 Node.js / Deno 的用户登录 YouTube 后，yt-dlp 会切到 tv_downgraded / web 客户端
+# 并依赖 JS 运行时解 EJS 挑战；缺了它会导致登录过风控后仍拿不到格式。
+if (-not $SkipQuickJsFetch) {
+    & $Python (Join-Path $projectRoot "scripts\fetch_quickjs.py")
+    if ($LASTEXITCODE -ne 0) { throw "内置 QuickJS-ng 下载失败（离线构建可先备好 bin\qjs.exe 再带 -SkipQuickJsFetch）" }
+}
+& $Python (Join-Path $projectRoot "scripts\fetch_quickjs.py") --check
+if ($LASTEXITCODE -ne 0) { throw "缺少内置 QuickJS-ng：bin\qjs.exe" }
 
 Set-Location -LiteralPath $projectRoot
 
@@ -111,6 +122,7 @@ $pyiArgs = @(
 $pyiArgs += $vcAdd
 $pyiArgs += @(
     "--collect-data", "faster_whisper",
+    "--collect-data", "yt_dlp_ejs",
     "--collect-data", "docx",
     "--collect-all", "sherpa_onnx",
     # 句向量语义对齐：onnxruntime 的 DLL/capi 与 tokenizers 的 Rust 扩展都要整包收，
@@ -120,6 +132,7 @@ $pyiArgs += @(
     # latex2mathml 运行时读包内的 unimathsymbols.txt（os.path.realpath(__file__) 定位）
     "--collect-data", "latex2mathml",
     "--add-data", "models/bge-small-zh-v1.5;models/bge-small-zh-v1.5",
+    "--add-binary", "bin/qjs.exe;bin",
     "--collect-submodules", "mcp.server",
     "--collect-data", "mcp",
     "--version-file", "scripts\version_info.txt",
@@ -131,12 +144,8 @@ $pyiArgs += @(
 & $Python @pyiArgs
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller 构建失败" }
 
-$target = Join-Path $projectRoot "dist\VideoToNo-$version-portable.exe"
-Copy-Item -LiteralPath (Join-Path $projectRoot "dist\VideoToNo.exe") -Destination $target -Force
-# 固定名副本：桌面快捷方式指向它，升级后无需改快捷方式目标
-$latest = Join-Path $projectRoot "dist\VideoToNo-portable.exe"
-Copy-Item -LiteralPath (Join-Path $projectRoot "dist\VideoToNo.exe") -Destination $latest -Force
-Remove-Item -LiteralPath (Join-Path $projectRoot "dist\VideoToNo.exe") -Force
+$exePath = Join-Path $projectRoot "dist\VideoToNo.exe"
+if (-not (Test-Path -LiteralPath $exePath)) { throw "未找到 PyInstaller 产物: $exePath" }
 
 # 收尾再量一次产物里的 VC++ 运行时版本，作为上面取源的兜底：包内 DLL 在搜索顺序上盖过用户
 # 自己的 System32，一份 2016 年的 base 会让每个用户的转写都崩 0xC0000005（2026-10 群测，
@@ -144,22 +153,31 @@ Remove-Item -LiteralPath (Join-Path $projectRoot "dist\VideoToNo.exe") -Force
 # 门槛定 14.10：msvcp140_1.dll 这个组件从 VS2017 15.3 才有，base 比 _1 老一整条产品线是
 # 不被支持的组合。宁可构建红叉，也不要发一个"用户一点就静默消失、日志一行不剩"的包。
 $runtimeDir = Join-Path $projectRoot ".tmp\bundle-runtimes"
-& $Python (Join-Path $projectRoot "scripts\extract_bundle_runtimes.py") $target --out $runtimeDir
+& $Python (Join-Path $projectRoot "scripts\extract_bundle_runtimes.py") $exePath --out $runtimeDir
 if ($LASTEXITCODE -ne 0) { throw "抽不出包内运行时，无法判断版本（PyInstaller 可能没收到）" }
 foreach ($dllName in @("msvcp140.dll", "vcruntime140.dll")) {
     $dllPath = Join-Path $runtimeDir $dllName
     if (-not (Test-Path -LiteralPath $dllPath)) { throw "包里没有 $dllName" }
-    $version = (Get-Item -LiteralPath $dllPath).VersionInfo.FileVersion
-    if ($version -notmatch '^(\d+)\.(\d+)') { throw "$dllName 版本号读不出来：$version" }
-    Write-Host ("  包内运行时 {0} -> {1}" -f $dllName, $version)
+    $dllVersion = (Get-Item -LiteralPath $dllPath).VersionInfo.FileVersion
+    if ($dllVersion -notmatch '^(\d+)\.(\d+)') { throw "$dllName 版本号读不出来：$dllVersion" }
+    Write-Host ("  包内运行时 {0} -> {1}" -f $dllName, $dllVersion)
     if ([int]$Matches[1] -lt 14 -or ([int]$Matches[1] -eq 14 -and [int]$Matches[2] -lt 10)) {
-        throw ("包内 $dllName 是 $version，低于 14.10（取源目录 $vcRuntimeDir 没生效）。" +
+        throw ("包内 $dllName 是 $dllVersion，低于 14.10（取源目录 $vcRuntimeDir 没生效）。" +
                "这个包会在转写时崩掉用户的任务：先查上面的取源日志，必要时用 " +
                "VIDEOTONOTES_VC_RUNTIME_DIR 指一份 14.10+ 的运行时再重打。")
     }
 }
 
+# 打包发布用便携压缩包：外层 zip 带版本号（避免下载目录撞名），内部为固定名 VideoToNo.exe
+# （桌面快捷方式、Skill 记住路径与应用内原地自更新均长期稳定不断链）。
+$zipPath = Join-Path $projectRoot "dist\VideoToNo-$version-windows-x64.zip"
+$zipOut = & $Python (Join-Path $projectRoot "scripts\pack_release_zip.py") $exePath $zipPath
+if ($LASTEXITCODE -ne 0) { throw "便携压缩包打包失败: $zipPath" }
+$zipSha256 = ([string]($zipOut | Select-Object -Last 1)).Trim()
+
 Write-Host ""
-Write-Host "构建完成: $target" -ForegroundColor Green
-Write-Host "固定名（快捷方式可指向此文件）: $latest" -ForegroundColor Cyan
-Write-Host "大小: $([math]::Round((Get-Item -LiteralPath $target).Length / 1MB, 1)) MB"
+Write-Host "构建完成（便携可执行文件）: $exePath" -ForegroundColor Cyan
+Write-Host "发布压缩包（含固定名 VideoToNo.exe）: $zipPath" -ForegroundColor Green
+Write-Host "exe 大小: $([math]::Round((Get-Item -LiteralPath $exePath).Length / 1MB, 1)) MB"
+Write-Host "zip 大小: $([math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 1)) MB"
+Write-Host "zip SHA-256: $zipSha256"

@@ -3066,8 +3066,11 @@ def test_cdp_openers_bypass_system_proxy(monkeypatch: pytest.MonkeyPatch) -> Non
         assert all(handler.proxies == {} for handler in proxy_handlers)
 
 
-def test_update_check_endpoint_reports_newer_release(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_update_check_endpoint_reports_newer_release(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """启动自检的更新端点：新版本在场时给全 tag/地址/节选，交前端弹窗。"""
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(
         main.update_check,
         "fetch_latest_release",
@@ -3090,8 +3093,11 @@ def test_update_check_endpoint_reports_newer_release(monkeypatch: pytest.MonkeyP
     assert body["notes"] == "修复若干"
 
 
-def test_update_check_endpoint_survives_github_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_update_check_endpoint_survives_github_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """GitHub 连不上时回 200 + ok=False，前端静默，不当成错误打扰用户。"""
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path)
 
     def boom(current, timeout=5.0):
         raise OSError("网络不通")

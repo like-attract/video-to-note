@@ -170,6 +170,7 @@ document.addEventListener('DOMContentLoaded', () => {
     loadAsrProviders();
     loadAppVersion();
     refreshBiliSavedState();
+    refreshYouTubeSavedState();
     loadRecentTasks(true);
     // 启动自检更新：晚几秒再发，别跟首屏请求抢路；失败静默，托盘里有手动入口
     window.setTimeout(runStartupUpdateCheck, 2500);
@@ -361,7 +362,9 @@ bindListener('recentSelectAll', 'change', (event) => {
     bindListener('llmModel', 'change', handleModelChange);
     bindListener('llmTestBtn', 'click', testLlmConnection);
     bindListener('diagBtn', 'click', runDiagnostics);
+    bindListener('appVersion', 'click', () => runUpdateCheck({ force: true, manual: true }));
     bindListener('updateAcceptBtn', 'click', acceptUpdateOffer);
+    bindListener('updateOpenReleaseBtn', 'click', openUpdateReleasePage);
     bindListener('updateIgnoreBtn', 'click', ignoreUpdateOffer);
     bindListener('updateCancelBtn', 'click', dismissUpdateOffer);
     bindListener('asrAdviceParaformerBtn', 'click', () => chooseAsrAdviceModel('paraformer-zh'));
@@ -409,11 +412,14 @@ bindListener('recentSelectAll', 'change', (event) => {
     bindListener('biliHintScanBtn', 'click', startBiliLogin);
     bindListener('biliHintManualBtn', 'click', revealBiliCredentials);
     bindListener('douyinLoginBtn', 'click', startDouyinLogin);
+    bindListener('youtubeHintLoginBtn', 'click', startYouTubeLogin);
+    bindListener('youtubeHintImportBtn', 'click', revealYouTubeCredentials);
     bindListener('biliHintDismissBtn', 'click', dismissBiliHint);
     bindListener('biliPagesAllBtn', 'click', () => setBiliPagesSelection('all'));
     bindListener('biliPagesNoneBtn', 'click', () => setBiliPagesSelection('none'));
     bindListener('biliPagesInvertBtn', 'click', () => setBiliPagesSelection('invert'));
     initBiliLogin();
+    initYouTubeLogin();
     bindListener('screenshotMode', 'change', toggleScreenshotSettings);
     bindListener('localFile', 'change', () => {
         updateFileInfo();
@@ -1036,6 +1042,11 @@ function mergePrefs(stored) {
                 model: String(record.model || '')
             };
         });
+    }
+    if (stored.update && typeof stored.update === 'object') {
+        if (typeof stored.update.ignored_version === 'string') {
+            next.update.ignored_version = stored.update.ignored_version;
+        }
     }
     return next;
 }
@@ -1866,12 +1877,13 @@ function setOutputMode(mode) {
 function applyOutputMode() {
     const transcript = isTranscriptMode();
     // 笔记专用设置整组藏掉（不是灰掉）：这条路上没有大模型调用，也没有第 5 步截图
-    ['summaryStyleField', 'reasoningEffortField', 'screenshotModeField',
-        'screenshotIntervalField', 'screenshotQualityField']
+    ['summaryStyleField', 'reasoningEffortField', 'screenshotModeField']
         .forEach((id) => {
             const element = byId(id);
             if (element) element.hidden = transcript;
         });
+    // 截图子项（间隔 / 清晰度 / 文末图集）由截图模式与输出类型共同决定，避免切回笔记时全部露出来
+    toggleScreenshotSettings();
     const hint = byId('outputModeHint');
     if (hint) {
         hint.hidden = !transcript;
@@ -1894,6 +1906,10 @@ function isBilibiliUrl(value) {
 
 function isDouyinUrl(value) {
     return /(^|\.)douyin\.com|iesdouyin\.com/.test(value);
+}
+
+function isYouTubeUrl(value) {
+    return /(^|[./])youtube\.com|(^|[./])youtu\.be/i.test(value);
 }
 
 function hasBiliCredentials() {
@@ -1925,6 +1941,7 @@ function updateBiliHint(forceShow = false) {
     const hasUrl = !fileSourceSelected();
     const isBili = hasUrl && isBilibiliUrl(value);
     const isDouyin = hasUrl && isDouyinUrl(value);
+    const isYouTube = hasUrl && isYouTubeUrl(value);
     const hint = byId('biliHint');
     const actions = byId('biliHintActions');
     const biliScanButton = byId('biliHintScanBtn');
@@ -1933,7 +1950,11 @@ function updateBiliHint(forceShow = false) {
     if (!hint || !actions || !biliScanButton || !biliManualButton) return;
     const douyinButton = byId('douyinLoginBtn');
     const douyinStatus = byId('douyinLoginStatus');
+    const ytLoginButton = byId('youtubeHintLoginBtn');
+    const ytImportButton = byId('youtubeHintImportBtn');
     if (douyinButton) douyinButton.hidden = true;
+    if (ytLoginButton) ytLoginButton.hidden = true;
+    if (ytImportButton) ytImportButton.hidden = true;
     if (douyinStatus) douyinStatus.textContent = '';
     if (forceShow || (isBili && !hasBiliCredentials() && !biliPromptDismissed)) {
         byId('biliHintTitle').textContent = '检测到 B 站链接';
@@ -1941,6 +1962,15 @@ function updateBiliHint(forceShow = false) {
         actions.hidden = false;
         biliScanButton.hidden = false;
         biliManualButton.hidden = false;
+        hint.hidden = false;
+    } else if (isYouTube && !youtubeSavedState.saved && !biliPromptDismissed) {
+        byId('biliHintTitle').textContent = '检测到 YouTube 链接';
+        byId('biliHintDesc').textContent = '先尝试直接解析；如果触发机器人验证或 403，可点击登录 YouTube 或导入 cookies.txt。';
+        actions.hidden = false;
+        biliScanButton.hidden = true;
+        biliManualButton.hidden = true;
+        if (ytLoginButton) ytLoginButton.hidden = false;
+        if (ytImportButton) ytImportButton.hidden = false;
         hint.hidden = false;
     } else if (forceShow || (isDouyin && !biliPromptDismissed)) {
         byId('biliHintTitle').textContent = '检测到抖音链接';
@@ -1961,6 +1991,15 @@ function revealBiliCredentials() {
     section.open = true;
     section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     byId('sessdata').focus();
+}
+
+function revealYouTubeCredentials() {
+    const section = byId('youtubeCredentialsSection');
+    if (!section) return;
+    section.open = true;
+    section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const input = byId('youtubeCookiesInput');
+    if (input) input.focus();
 }
 
 function dismissBiliHint() {
@@ -2347,6 +2386,216 @@ function stopDouyinLoginPolling() {
     byId('douyinLoginBtn').disabled = false;
 }
 
+let youtubeLoginTimer = null;
+let youtubeSavedState = { saved: false, cookie_count: 0, has_login_cookies: false, source: '' };
+
+function initYouTubeLogin() {
+    bindListener('youtubeLoginBtn', 'click', startYouTubeLogin);
+    bindListener('youtubeReloginBtn', 'click', () => startYouTubeLogin({ force: true }));
+    bindListener('youtubeLoginCancelBtn', 'click', cancelYouTubeLogin);
+    bindListener('youtubeClearSavedBtn', 'click', clearSavedYouTubeCredentials);
+    bindListener('youtubeCookieFileBtn', 'click', () => {
+        const picker = byId('youtubeCookieFile');
+        if (picker) picker.click();
+    });
+    bindListener('youtubeCookieFile', 'change', handleYouTubeCookieFilePicked);
+    bindListener('youtubeSaveCookiesBtn', 'click', saveTypedYouTubeCookies);
+}
+
+async function refreshYouTubeSavedState() {
+    try {
+        const response = await fetch(`${API_BASE}/youtube-credentials`, { cache: 'no-store' });
+        const data = await readResponse(response, '读取 YouTube 凭据状态失败');
+        youtubeSavedState = {
+            saved: Boolean(data.saved),
+            cookie_count: Number(data.cookie_count || 0),
+            has_login_cookies: Boolean(data.has_login_cookies),
+            source: String(data.source || '')
+        };
+    } catch {
+        youtubeSavedState = { saved: false, cookie_count: 0, has_login_cookies: false, source: '' };
+    }
+    const line = byId('youtubeSavedState');
+    if (line) {
+        line.hidden = !youtubeSavedState.saved;
+        if (youtubeSavedState.saved) {
+            const loginTag = youtubeSavedState.has_login_cookies
+                ? '含完整登录态'
+                : '未检测到完整的 YouTube 登录态（建议点「重新登录（换账号）」或登录后重新导出 cookies.txt）';
+            const srcTag = youtubeSavedState.source === 'browser' ? '浏览器登录' : 'cookies.txt';
+            line.textContent = `本机已加密保存 YouTube 凭据（${srcTag} · ${youtubeSavedState.cookie_count} 条 Cookie · ${loginTag}），任务会自动携带。`;
+        } else {
+            line.textContent = '';
+        }
+    }
+    const clearBtn = byId('youtubeClearSavedBtn');
+    if (clearBtn) clearBtn.hidden = !youtubeSavedState.saved;
+    updateBiliHint();
+}
+
+async function startYouTubeLogin(options = {}) {
+    if (youtubeLoginTimer) return;
+    const force = Boolean(options.force);
+    if (force && !window.confirm(
+        '将清除独立浏览器里的 YouTube 登录态和本机已保存的 YouTube 凭据，然后打开新窗口重新登录。继续吗？'
+    )) return;
+    if (force) {
+        try {
+            await fetch(`${API_BASE}/youtube-credentials`, { method: 'DELETE' });
+        } catch {
+            // 清除失败也继续
+        }
+        await refreshYouTubeSavedState();
+    }
+    const section = byId('youtubeCredentialsSection');
+    if (section) section.open = true;
+    const statusEl = byId('youtubeLoginStatus');
+    const loginBtn = byId('youtubeLoginBtn');
+    const cancelBtn = byId('youtubeLoginCancelBtn');
+    if (statusEl) statusEl.textContent = '正在打开浏览器窗口…';
+    if (loginBtn) loginBtn.disabled = true;
+    try {
+        const response = await fetch(`${API_BASE}/youtube-login/start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ force })
+        });
+        const data = await readResponse(response, '启动 YouTube 登录失败');
+        if (!data.ok) {
+            if (statusEl) statusEl.textContent = data.error || data.message || '启动失败';
+            if (loginBtn) loginBtn.disabled = false;
+            showToast(data.error || data.message || '启动失败', 'error');
+            return;
+        }
+        if (data.state === 'ready') {
+            stopYouTubeLoginPolling();
+            await refreshYouTubeSavedState();
+            if (data.save_error) {
+                showToast(`YouTube 凭据保存失败：${data.save_error}`, 'error');
+            } else {
+                showToast(
+                    force
+                        ? '已重新导入 YouTube 登录态'
+                        : '已恢复上次登录的 YouTube 账号；要换账号请点「重新登录（换账号）」',
+                    'success'
+                );
+            }
+            return;
+        }
+        if (statusEl) statusEl.textContent = data.message || '请在打开的窗口中登录 YouTube（Google 账号）';
+        if (cancelBtn) cancelBtn.hidden = false;
+        youtubeLoginTimer = window.setInterval(pollYouTubeLogin, 2000);
+        pollYouTubeLogin();
+    } catch (error) {
+        if (statusEl) statusEl.textContent = `启动失败：${error.message}`;
+        if (loginBtn) loginBtn.disabled = false;
+        showToast(`启动失败：${error.message}`, 'error');
+    }
+}
+
+async function pollYouTubeLogin() {
+    const statusEl = byId('youtubeLoginStatus');
+    try {
+        const response = await fetch(`${API_BASE}/youtube-login/status`, { cache: 'no-store' });
+        const data = await readResponse(response, '读取 YouTube 登录状态失败');
+        if (statusEl) statusEl.textContent = data.message || '';
+        if (data.state === 'ready') {
+            stopYouTubeLoginPolling();
+            await refreshYouTubeSavedState();
+            if (data.save_error) {
+                showToast(`YouTube 凭据保存失败：${data.save_error}`, 'error');
+            } else {
+                showToast('YouTube 登录成功，凭据已加密保存到本机（窗口已自动关闭）', 'success');
+            }
+        } else if (['failed', 'timeout'].includes(data.state)) {
+            stopYouTubeLoginPolling();
+            showToast(data.message || 'YouTube 登录未完成', 'error');
+        }
+    } catch {
+        if (statusEl) statusEl.textContent = '状态读取失败，正在重试…';
+    }
+}
+
+function stopYouTubeLoginPolling() {
+    if (youtubeLoginTimer !== null) {
+        window.clearInterval(youtubeLoginTimer);
+        youtubeLoginTimer = null;
+    }
+    const loginBtn = byId('youtubeLoginBtn');
+    const cancelBtn = byId('youtubeLoginCancelBtn');
+    const statusEl = byId('youtubeLoginStatus');
+    if (loginBtn) loginBtn.disabled = false;
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (statusEl) statusEl.textContent = '';
+}
+
+async function cancelYouTubeLogin() {
+    stopYouTubeLoginPolling();
+    try {
+        await fetch(`${API_BASE}/youtube-login/cancel`, { method: 'POST' });
+    } catch {
+        // 后端不可达时忽略
+    }
+}
+
+async function handleYouTubeCookieFilePicked(event) {
+    const input = event.target;
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    try {
+        const text = await file.text();
+        await submitYouTubeCookiesTxt(text);
+    } catch (error) {
+        showToast(`读取文件失败：${error.message}`, 'error');
+    } finally {
+        input.value = '';
+    }
+}
+
+async function saveTypedYouTubeCookies() {
+    const input = byId('youtubeCookiesInput');
+    const text = input ? input.value.trim() : '';
+    if (!text) {
+        showToast('请先粘贴 Netscape 格式的 cookies.txt 内容，或点击「选择 cookies.txt 文件」', 'error');
+        return;
+    }
+    const ok = await submitYouTubeCookiesTxt(text);
+    if (ok && input) input.value = '';
+}
+
+async function submitYouTubeCookiesTxt(cookiesTxt) {
+    try {
+        const response = await fetch(`${API_BASE}/youtube-credentials`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cookies_txt: cookiesTxt })
+        });
+        const data = await readResponse(response, '保存 YouTube 凭据失败');
+        await refreshYouTubeSavedState();
+        showToast(
+            data.has_login_cookies
+                ? `YouTube cookies.txt 已加密保存到本机（共 ${data.cookie_count} 条 Cookie）`
+                : `已保存 ${data.cookie_count} 条 Cookie，但未检测到登录态；如仍触发机器人验证请登录 YouTube 后重新导出`,
+            data.has_login_cookies ? 'success' : 'error'
+        );
+        return true;
+    } catch (error) {
+        showToast(`保存失败：${error.message}`, 'error');
+        return false;
+    }
+}
+
+async function clearSavedYouTubeCredentials() {
+    if (!window.confirm('清除后，本机保存的 YouTube 凭据会被删除。确定清除吗？')) return;
+    try {
+        await fetch(`${API_BASE}/youtube-credentials`, { method: 'DELETE' });
+        showToast('已清除本机保存的 YouTube 凭据', 'success');
+    } catch (error) {
+        showToast(`清除失败：${error.message}`, 'error');
+    }
+    await refreshYouTubeSavedState();
+}
+
 function updateFileInfo() {
     const fileInfo = byId('fileInfo');
     if (!fileInfo) return;
@@ -2358,7 +2607,7 @@ function updateFileInfo() {
         return;
     }
     if (!fileSourceSelected()) {
-        fileInfo.textContent = `支持 B 站/抖音等视频链接与最大 ${maxUploadLabel} 的本地视频`;
+        fileInfo.textContent = `支持 B 站/YouTube/抖音等视频链接与最大 ${maxUploadLabel} 的本地视频`;
         return;
     }
     fileInfo.textContent = file
@@ -3077,7 +3326,7 @@ function normalizeVideoInput(raw) {
         const parsed = new URL(value);
         if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return value;
     } catch { /* 非完整链接，走下方提取 */ }
-    const link = value.match(/(?:https?:\/\/)?(?:www\.|m\.|v\.)?(?:bilibili\.com|b23\.tv|douyin\.com|iesdouyin\.com)\/\S+/i);
+    const link = value.match(/(?:https?:\/\/)?(?:www\.|m\.|music\.|v\.)?(?:bilibili\.com|b23\.tv|douyin\.com|iesdouyin\.com|youtube\.com|youtu\.be)\/\S+/i);
     if (link) {
         const cleaned = link[0].replace(/[.,;:!?。，；：！？、）】」』”/]+$/, '');
         return cleaned.startsWith('http') ? cleaned : `https://${cleaned}`;
@@ -5073,42 +5322,384 @@ function renderDiagnostics(report, payload, healthVerdict) {
 }
 
 let updateOffer = null;
+let updatePollTimer = null;
+let updateJobState = 'idle';
+let updateRestarting = false;
 
-async function runStartupUpdateCheck() {
-    try {
-        const response = await fetchWithTimeout(`${API_BASE}/update/check`, {}, 10000);
-        const data = await readResponse(response, '检查更新失败');
-        if (!data.ok || !data.update_available) return;
-        const ignored = (prefs.update && prefs.update.ignored_version) || '';
-        if (ignored && ignored === data.latest_version) return;
-        updateOffer = data;
-        const notes = data.notes ? data.notes.trim().slice(0, 300) : '';
-        byId('updateBody').textContent = `发现新版本 ${data.latest_version}（当前 v${data.current_version}）。`
-            + (notes ? `\n\n更新内容（节选）：\n${notes}` : '')
-            + '\n\n确定更新会打开 GitHub 发布页，下载后替换本程序即可。';
-        byId('updateModal').hidden = false;
-    } catch {
-        // 启动自检失败不打扰：网络常态问题，托盘菜单里随时可以手动检查
+function stopUpdatePolling() {
+    if (updatePollTimer) {
+        window.clearTimeout(updatePollTimer);
+        updatePollTimer = null;
     }
 }
 
-function acceptUpdateOffer() {
-    byId('updateModal').hidden = true;
-    if (updateOffer && updateOffer.release_url) {
-        window.open(updateOffer.release_url, '_blank', 'noopener');
+function formatUpdateSpeed(bps) {
+    const value = Number(bps) || 0;
+    if (value <= 0) return '';
+    if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB/s`;
+    return `${Math.max(1, Math.round(value / 1024))} KB/s`;
+}
+
+function openUpdateReleasePage() {
+    const url = (updateOffer && updateOffer.release_url)
+        || 'https://github.com/like-attract/video-to-note/releases/latest';
+    window.open(url, '_blank', 'noopener');
+}
+
+function renderUpdateModal(offer, job = null) {
+    const notes = offer.notes ? offer.notes.trim().slice(0, 320) : '';
+    const canAuto = Boolean(offer.can_auto_update);
+    const assetSize = offer.asset && offer.asset.size ? `（约 ${formatBytes(offer.asset.size)}）` : '';
+    const stagedReady = Boolean(
+        canAuto && offer.staged_version && offer.staged_version === offer.latest_version
+    );
+    const state = (job && job.state) || (stagedReady ? 'ready' : 'idle');
+    updateJobState = state;
+
+    let footerHint = '';
+    if (canAuto) {
+        footerHint = state === 'ready'
+            ? '\n\n新版本安装包已下载并校验完成，点击「立即重启更新」即可原地替换并自动重启。'
+            : `\n\n点击「立即更新」将在应用内下载${assetSize}并校验 SHA-256，完成后重启生效；数据与密钥保存在 workspace/ 中不会丢失。`;
+    } else {
+        const reason = offer.auto_update_reason || '点击按钮会打开 GitHub 发布页，下载压缩包解压后替换程序即可。';
+        footerHint = `\n\n${reason}`;
     }
+
+    byId('updateTitle').textContent = state === 'ready' ? '新版本已就绪' : '发现新版本';
+    byId('updateBody').textContent = `发现新版本 ${offer.latest_version}（当前 v${offer.current_version}）。`
+        + (notes ? `\n\n更新内容（节选）：\n${notes}` : '')
+        + footerHint;
+
+    const progressWrap = byId('updateProgressWrap');
+    const bar = byId('updateProgressBar');
+    const text = byId('updateProgressText');
+    const errorBox = byId('updateError');
+    const acceptBtn = byId('updateAcceptBtn');
+    const releaseBtn = byId('updateOpenReleaseBtn');
+    const ignoreBtn = byId('updateIgnoreBtn');
+    const cancelBtn = byId('updateCancelBtn');
+
+    errorBox.hidden = true;
+    errorBox.textContent = '';
+
+    const activeDownload = state === 'downloading' || state === 'verifying' || state === 'extracting';
+    const busyRestart = state === 'applying' || state === 'restarting' || updateRestarting;
+
+    if (activeDownload || state === 'ready' || busyRestart || (state === 'cancelled' && job && job.message)) {
+        progressWrap.hidden = false;
+        if (state === 'downloading') {
+            const total = Number(job && job.total) || 0;
+            const downloaded = Number(job && job.downloaded) || 0;
+            if (total > 0) {
+                const pct = Math.min(100, Math.round((downloaded / total) * 100));
+                bar.classList.remove('is-indeterminate');
+                bar.style.width = `${pct}%`;
+                const speed = formatUpdateSpeed(job.speed_bps);
+                text.textContent = `正在下载 ${job.asset_name || '更新包'}：${formatBytes(downloaded)} / ${formatBytes(total)}（${pct}%）`
+                    + (speed ? ` · ${speed}` : '');
+            } else {
+                bar.classList.add('is-indeterminate');
+                text.textContent = (job && job.message) || '正在下载更新包…';
+            }
+        } else if (state === 'verifying' || state === 'extracting' || busyRestart) {
+            bar.classList.add('is-indeterminate');
+            text.textContent = (job && job.message) || '正在处理更新…';
+        } else if (state === 'ready') {
+            bar.classList.remove('is-indeterminate');
+            bar.style.width = '100%';
+            text.textContent = (job && job.message) || `新版本 ${offer.latest_version} 已就绪，点击「立即重启更新」即可切换。`;
+        } else {
+            bar.classList.remove('is-indeterminate');
+            bar.style.width = `${Math.min(100, Number(job && job.percent) || 0)}%`;
+            text.textContent = job.message;
+        }
+    } else {
+        progressWrap.hidden = true;
+        bar.classList.remove('is-indeterminate');
+        bar.style.width = '0%';
+        text.textContent = '';
+    }
+
+    if (state === 'error' && job && job.error) {
+        errorBox.textContent = job.error;
+        errorBox.hidden = false;
+    }
+
+    if (!canAuto) {
+        acceptBtn.textContent = '打开 Release 页面';
+        acceptBtn.disabled = false;
+        releaseBtn.hidden = true;
+        ignoreBtn.hidden = false;
+        ignoreBtn.disabled = false;
+        cancelBtn.textContent = '稍后再说';
+        cancelBtn.disabled = false;
+        return;
+    }
+
+    releaseBtn.hidden = false;
+    releaseBtn.disabled = busyRestart;
+    if (busyRestart) {
+        acceptBtn.textContent = '正在重启…';
+        acceptBtn.disabled = true;
+        ignoreBtn.hidden = true;
+        cancelBtn.textContent = '稍后再说';
+        cancelBtn.disabled = true;
+    } else if (activeDownload) {
+        acceptBtn.textContent = state === 'downloading'
+            ? '下载中…'
+            : (state === 'verifying' ? '校验中…' : '解压中…');
+        acceptBtn.disabled = true;
+        ignoreBtn.hidden = true;
+        cancelBtn.textContent = '取消下载';
+        cancelBtn.disabled = false;
+    } else if (state === 'ready') {
+        acceptBtn.textContent = '立即重启更新';
+        acceptBtn.disabled = false;
+        ignoreBtn.hidden = true;
+        cancelBtn.textContent = '稍后再说';
+        cancelBtn.disabled = false;
+    } else if (state === 'error') {
+        acceptBtn.textContent = '重试下载';
+        acceptBtn.disabled = false;
+        ignoreBtn.hidden = false;
+        ignoreBtn.disabled = false;
+        cancelBtn.textContent = '关闭';
+        cancelBtn.disabled = false;
+    } else if (state === 'cancelled') {
+        acceptBtn.textContent = '继续下载';
+        acceptBtn.disabled = false;
+        ignoreBtn.hidden = false;
+        ignoreBtn.disabled = false;
+        cancelBtn.textContent = '关闭';
+        cancelBtn.disabled = false;
+    } else {
+        acceptBtn.textContent = '立即更新';
+        acceptBtn.disabled = false;
+        ignoreBtn.hidden = false;
+        ignoreBtn.disabled = false;
+        cancelBtn.textContent = '稍后再说';
+        cancelBtn.disabled = false;
+    }
+}
+
+async function fetchUpdateStatus() {
+    try {
+        const response = await fetchWithTimeout(`${API_BASE}/update/status`, {}, 5000);
+        if (!response.ok) return null;
+        return await response.json();
+    } catch {
+        return null;
+    }
+}
+
+async function runStartupUpdateCheck() {
+    await runUpdateCheck({ force: false, manual: false });
+}
+
+async function runUpdateCheck({ force = false, manual = false } = {}) {
+    try {
+        if (manual) {
+            showToast('正在检查更新…', 'info');
+        }
+        const query = force ? '?force=1' : '';
+        const response = await fetchWithTimeout(`${API_BASE}/update/check${query}`, {}, 10000);
+        const data = await readResponse(response, '检查更新失败');
+        if (!data.ok) {
+            if (manual) showToast(data.error || '检查更新失败，请稍后重试', 'error');
+            return;
+        }
+        if (!data.update_available) {
+            if (manual) showToast(`当前已是最新版本（v${data.current_version}）`, 'info');
+            return;
+        }
+        const job = await fetchUpdateStatus();
+        const activeOrReady = job && ['downloading', 'verifying', 'extracting', 'ready'].includes(job.state);
+        const ignoredLocal = (prefs.update && prefs.update.ignored_version) || '';
+        const ignoredServer = typeof data.ignored_version === 'string' ? data.ignored_version : '';
+        const isIgnored = Boolean(
+            (ignoredLocal && ignoredLocal === data.latest_version)
+            || (ignoredServer && ignoredServer === data.latest_version)
+        );
+        if (!manual && !activeOrReady && isIgnored) return;
+
+        updateOffer = data;
+        renderUpdateModal(data, job);
+        byId('updateModal').hidden = false;
+        if (job && ['downloading', 'verifying', 'extracting'].includes(job.state)) {
+            scheduleUpdateStatusPoll();
+        }
+    } catch (error) {
+        if (manual) {
+            showToast(error.message || '检查更新失败，请稍后重试', 'error');
+        }
+    }
+}
+
+function scheduleUpdateStatusPoll() {
+    stopUpdatePolling();
+    updatePollTimer = window.setTimeout(async () => {
+        if (!updateOffer || updateRestarting) return;
+        const job = await fetchUpdateStatus();
+        if (!job) {
+            scheduleUpdateStatusPoll();
+            return;
+        }
+        renderUpdateModal(updateOffer, job);
+        if (['downloading', 'verifying', 'extracting'].includes(job.state)) {
+            scheduleUpdateStatusPoll();
+        } else {
+            stopUpdatePolling();
+        }
+    }, 600);
+}
+
+async function startInAppUpdateDownload() {
+    if (!updateOffer) return;
+    byId('updateError').hidden = true;
+    renderUpdateModal(updateOffer, {
+        state: 'downloading',
+        asset_name: updateOffer.asset ? updateOffer.asset.name : '',
+        downloaded: 0,
+        total: updateOffer.asset ? updateOffer.asset.size : 0,
+        message: '正在启动更新下载…',
+    });
+    try {
+        const response = await fetchWithTimeout(`${API_BASE}/update/download`, { method: 'POST' }, 15000);
+        const job = await readResponse(response, '启动更新下载失败');
+        renderUpdateModal(updateOffer, job);
+        if (['downloading', 'verifying', 'extracting'].includes(job.state)) {
+            scheduleUpdateStatusPoll();
+        }
+    } catch (error) {
+        renderUpdateModal(updateOffer, {
+            state: 'error',
+            error: error.message || '启动更新下载失败，可点击「查看 Release 页」手动下载。',
+        });
+    }
+}
+
+async function waitForRestartedVersion(oldVersion, targetVersion) {
+    const deadline = Date.now() + 35000;
+    while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        try {
+            const response = await fetchWithTimeout(`${API_BASE}/health`, { cache: 'no-store' }, 2500);
+            if (!response.ok) continue;
+            const health = await response.json();
+            if (health && health.status === 'ok' && health.version && health.version !== oldVersion) {
+                showToast(`已更新到 v${health.version}，正在刷新页面…`, 'info');
+                window.setTimeout(() => window.location.reload(), 300);
+                return;
+            }
+        } catch {
+            // 重启切换瞬间端口短暂关闭属正常现象，继续等新版本拉起
+        }
+    }
+    updateRestarting = false;
+    const errorBox = byId('updateError');
+    errorBox.textContent = `已替换到 ${targetVersion}，但页面暂未自动重连。请手动刷新页面，或重新双击 VideoToNo.exe 启动。`;
+    errorBox.hidden = false;
+    byId('updateCancelBtn').disabled = false;
+    byId('updateOpenReleaseBtn').disabled = false;
+}
+
+async function applyStagedUpdate() {
+    if (!updateOffer || updateRestarting) return;
+    const oldVersion = updateOffer.current_version;
+    const targetVersion = updateOffer.latest_version;
+    byId('updateError').hidden = true;
+    renderUpdateModal(updateOffer, {
+        state: 'applying',
+        message: '正在替换程序文件并准备重启…',
+    });
+    try {
+        const response = await fetchWithTimeout(`${API_BASE}/update/apply`, { method: 'POST' }, 30000);
+        const result = await readResponse(response, '应用更新失败');
+        if (result.restarting) {
+            updateRestarting = true;
+            renderUpdateModal(updateOffer, {
+                state: 'restarting',
+                message: `已完成替换，正在重启 VideoToNo 并切换到 ${targetVersion}，请稍候…`,
+            });
+            await waitForRestartedVersion(oldVersion, targetVersion);
+        } else {
+            renderUpdateModal(updateOffer, {
+                state: 'ready',
+                message: result.message || '新版本已替换完成，请手动重新启动 VideoToNo。',
+            });
+        }
+    } catch (error) {
+        // 若因当前有运行中任务被 409 拦截，保持 ready 状态让用户任务完成后直接再点一次
+        const job = await fetchUpdateStatus();
+        const nextState = job && job.staged_version ? 'ready' : 'error';
+        renderUpdateModal(updateOffer, {
+            ...(job || {}),
+            state: nextState,
+            error: error.message || '替换程序文件失败，可点击「查看 Release 页」手动更新。',
+        });
+        const errorBox = byId('updateError');
+        errorBox.textContent = error.message || '替换程序文件失败，可点击「查看 Release 页」手动更新。';
+        errorBox.hidden = false;
+    }
+}
+
+async function acceptUpdateOffer() {
+    if (!updateOffer) return;
+    if (!updateOffer.can_auto_update) {
+        byId('updateModal').hidden = true;
+        openUpdateReleasePage();
+        return;
+    }
+    if (updateJobState === 'ready') {
+        await applyStagedUpdate();
+        return;
+    }
+    await startInAppUpdateDownload();
 }
 
 function ignoreUpdateOffer() {
+    stopUpdatePolling();
     if (updateOffer && updateOffer.latest_version) {
+        const version = updateOffer.latest_version;
         prefs.update = prefs.update || {};
-        prefs.update.ignored_version = updateOffer.latest_version;
-        schedulePersist(persistPrefs);
+        prefs.update.ignored_version = version;
+        // 立刻同步写 localStorage（不用防抖），避免点完立刻关窗丢记录；
+        // 同时写进后端 workspace/_updates/prefs.json，换端口（8000→8001）或换浏览器也不失效。
+        persistPrefs();
+        fetchWithTimeout(
+            `${API_BASE}/update/ignore`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ version }),
+            },
+            5000
+        ).catch(() => {});
     }
     byId('updateModal').hidden = true;
 }
 
-function dismissUpdateOffer() {
+async function dismissUpdateOffer() {
+    if (updateRestarting) return;
+    if (['downloading', 'verifying', 'extracting'].includes(updateJobState)) {
+        stopUpdatePolling();
+        try {
+            const response = await fetchWithTimeout(`${API_BASE}/update/cancel`, { method: 'POST' }, 5000);
+            const job = await readResponse(response, '取消下载失败');
+            if (updateOffer) {
+                renderUpdateModal(updateOffer, {
+                    ...job,
+                    state: 'cancelled',
+                    message: job.message || '已取消下载（已保留断点，下次可续传）。',
+                });
+            }
+        } catch {
+            byId('updateModal').hidden = true;
+        }
+        return;
+    }
+    stopUpdatePolling();
     byId('updateModal').hidden = true;
 }
 

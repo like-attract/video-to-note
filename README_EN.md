@@ -2,7 +2,7 @@
   <img src="sources/icon.png" width="96" alt="VideoToNo icon">
 </p>
 
-<h1 align="center">VideoToNo v1.5.2</h1>
+<h1 align="center">VideoToNo v1.5.3</h1>
 
 <p align="center"><em>Turn videos into Markdown notes you can revisit</em></p>
 
@@ -18,16 +18,17 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 > 🤖 **Agent Skill available**: copy the `skills/video-to-note/` directory from this repo into your agent's skills directory (WorkBuddy uses `~/.workbuddy-ai/skills/`; Claude Code and pi follow their own conventions) and agents like WorkBuddy, Claude Code or pi can generate video notes from a single sentence. **The Skill is only a remote control — VideoToNo itself must exist on the machine first** (the portable exe is enough; no need to launch it). WorkBuddy can also attach to the local MCP server directly — see the **MCP / AI clients** and **Agent Skill** sections below. See `skills/video-to-note/SKILL.md` for details.
 
-## 🆕 What's New (v1.5.0 → v1.5.2)
+## 🆕 What's New (v1.5.2 → v1.5.3)
 
-- **New AI clients can attach to MCP again**: DSH, recent Codex builds and Claude Code only speak Streamable HTTP, while we only served the legacy SSE endpoint. Both are now served on the same port — `http://127.0.0.1:8000/mcp` (Streamable HTTP) and the old `http://127.0.0.1:8000/mcp/sse` — and the sidebar "Connect an agent (MCP)" card was updated to match.
-- **Every line finds its timestamp**: alignment no longer scores a single caption line at a time — it scores a window of adjacent lines together, so a sentence the platform split into several short captions still lands on the right moment. Paraphrased lines are rescued by local sentence-embedding alignment (bge-small built in, bge-base downloadable). Lines that still miss are interpolated inside their section instead of sharing one timestamp for the whole note, and the UI dims those values.
-- **Word export looks like a real document**: a new "official document" style follows GB/T 9704 (margins, 16 pt FangSong body at fixed 28 pt line spacing, 22 pt title, four heading number levels, optional table of contents, page numbers starting from the body). Formulas in the note (inline and block) are no longer exported as raw text — they become native Word equations that you can edit with Word's own equation editor (Alt+=), with no MathType needed.
-- **Screenshots under list items get their own block**: an image under a list item is no longer folded into that item (which attached the screenshot to the wrong line); existing notes are migrated with a backup of the original file, and the hover actions replace or delete it.
+- **Much smoother YouTube support**: added an optional "YouTube Access Credentials" panel with one-click isolated browser sign-in or `cookies.txt` import (encrypted locally on Windows) to get past bot checks and age gates; the portable build now bundles a lightweight JS runtime so machines without Node.js or Deno can extract, fetch captions and download directly; auto-captions prefer original-language tracks and media picks direct streams first to avoid 403/429 errors and slow HLS playlists.
+- **In-app one-click updates & fixed-name portable zip**: releases now ship as `VideoToNo-1.5.3-windows-x64.zip` containing a fixed `VideoToNo.exe`, so desktop shortcuts and Agent Skill paths stay valid across upgrades; when a new version is found, you can download it in-app (with Range resume and SHA-256 verification) and restart to swap in place; startup update checks now use a 12-hour local cooldown cache, and clicking the top-left version badge checks manually at any time.
+- **Fixed "Skip this version" resetting on restart**: skipping a version is now persisted cleanly across restarts and port changes until a newer release ships (manual checks still work as expected); also fixed sidebar screenshot sub-options unfolding when switching between "Transcript only" and "Generate note".
 - A handful of smaller fixes.
 
 <details>
-<summary>Previous releases (v1.5.0 and earlier)</summary>
+<summary>Previous releases (v1.5.2 and earlier)</summary>
+
+- **v1.5.2**: added Streamable HTTP (`/mcp`) alongside legacy SSE on the same port; upgraded subtitle alignment with sliding-window scoring and local sentence-embedding fallback (bge-small built in, bge-base downloadable); added GB/T 9704 official-document Word style and native Word OMML equations; separated list screenshots into standalone blocks and fixed false Bilibili quality warnings.
 
 - **v1.5.0**: three screenshot modes (locate / interval) plus the screenshot-source panel; online speech recognition (OpenAI-compatible, Alibaba Cloud, Tencent Cloud); A4 Word layout with shaded repeating table headers and a rule on quotes; collapsible sidebar and bulk cleanup of recent tasks.
 
@@ -73,9 +74,9 @@ VideoToNo turns the **"video → structured notes" pipeline** into a local-first
 
 ## 🚀 Portable build (recommended)
 
-No Python or development setup is required. Download `VideoToNo-1.5.2-portable.exe` from the [latest Release](https://github.com/like-attract/video-to-note/releases/latest):
+No Python or development setup is required. Download `VideoToNo-1.5.3-windows-x64.zip` from the [latest Release](https://github.com/like-attract/video-to-note/releases/latest):
 
-1. Download and double-click the exe;
+1. Download the zip archive, extract `VideoToNo.exe`, and double-click it (future updates can be installed in-app without breaking shortcuts or losing data);
 2. Wait for the local page to open in your browser;
 3. Paste a video URL or upload a local file — for a finished note, enter a provider, model, and API key first; **for a timestamped transcript only, choose "Transcript only" and enter nothing**;
 4. Generate and review the note or the transcript.

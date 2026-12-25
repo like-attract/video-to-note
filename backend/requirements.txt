@@ -1,7 +1,8 @@
 fastapi>=0.115,<1
 uvicorn[standard]>=0.30,<1
 python-multipart>=0.0.9,<1
-yt-dlp>=2026.7.4
+yt-dlp>=2026.12.12
+yt-dlp-ejs>=0.9.0
 faster-whisper>=1.2,<2
 sherpa-onnx>=1.13,<2
 openai>=1.68,<3

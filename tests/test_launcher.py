@@ -277,3 +277,52 @@ def test_headless_starts_service_without_browser_or_tray(
     assert launcher.main() == 0
     assert opened == []
     assert server.should_exit is True
+
+
+def test_read_restart_options() -> None:
+    assert launcher.read_restart_options([]) == (0, False)
+    assert launcher.read_restart_options(["--wait-pid", "1234", "--no-browser"]) == (1234, True)
+    assert launcher.read_restart_options(["--wait-pid", "bad"]) == (0, False)
+    assert launcher.read_restart_options(["--wait-pid"]) == (0, False)
+
+
+def test_clean_pyinstaller_env_resets_bootloader_and_strips_meipass(
+    monkeypatch, tmp_path: Path
+) -> None:
+    mei = tmp_path / "_MEI12345"
+    mei.mkdir()
+    monkeypatch.setattr(launcher.sys, "_MEIPASS", str(mei), raising=False)
+    env = launcher.clean_pyinstaller_env(
+        {
+            "PATH": f"{mei}{launcher.os.pathsep}C:\\Windows\\System32",
+            "TCL_LIBRARY": str(mei / "tcl"),
+            "_MEIPASS2": str(mei),
+            "VIDEOTONOTES_HEADLESS": "1",
+            "VIDEOTONOTES_WORKSPACE": "D:\\my_ws",
+        }
+    )
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert "_MEIPASS2" not in env
+    assert "VIDEOTONOTES_HEADLESS" not in env
+    assert "TCL_LIBRARY" not in env
+    assert str(mei) not in env["PATH"]
+    assert env["VIDEOTONOTES_WORKSPACE"] == "D:\\my_ws"
+
+
+def test_launch_restarted_app_passes_wait_pid_and_no_browser(
+    monkeypatch, tmp_path: Path
+) -> None:
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+    exe = tmp_path / "VideoToNo.exe"
+    launcher.launch_restarted_app(exe, 4321, open_browser=False)
+
+    assert captured["cmd"] == [str(exe), "--wait-pid", "4321", "--no-browser"]
+    assert captured["kwargs"]["cwd"] == str(tmp_path)
+    assert captured["kwargs"]["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"

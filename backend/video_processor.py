@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import urllib.error
@@ -19,6 +20,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urljoin, urlunsplit
 
 import yt_dlp
 
+from .config_store import extract_youtube_cookie_header
 from .download import download_to_file
 from .transcript import TranscriptSegment, parse_subtitle_payload
 from .vision_locator import locate_and_crop, resize_to_profile, resolve_profile
@@ -36,6 +38,23 @@ SHOT_QUALITY_FORMATS = {
     "readable": "bestvideo[height<=720]/bestvideo",
     "sharp": "bestvideo[height<=1080]/bestvideo",
 }
+# YouTube 优先选直连 HTTPS 单文件流：否则 preview 档的 worstvideo 极易落到 500+ 分片的
+# m3u8_native（实测仅 8 KB/s），而同清晰度直连 MP4 只需几秒。
+YOUTUBE_SHOT_QUALITY_FORMATS = {
+    "preview": (
+        "worstvideo[height>=360][protocol^=http][protocol!*=m3u8]/"
+        "worstvideo[height>=360]/worstvideo/worst"
+    ),
+    "readable": (
+        "bestvideo[height<=720][protocol^=http][protocol!*=m3u8]/"
+        "bestvideo[height<=720]/bestvideo"
+    ),
+    "sharp": (
+        "bestvideo[height<=1080][protocol^=http][protocol!*=m3u8]/"
+        "bestvideo[height<=1080]/bestvideo"
+    ),
+}
+YOUTUBE_AUDIO_FORMAT = "bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio/best"
 SHOT_QUALITY_MIN_HEIGHTS = {"preview": 360, "readable": 720, "sharp": 1080}
 # playurl 的 qn：16=360P、32=480P、64=720P、80=1080P；不传时服务端默认 32（480P）
 SHOT_QUALITY_QN = {"preview": 16, "readable": 64, "sharp": 80}
@@ -172,7 +191,7 @@ def merge_bilibili_pages(
 
 
 _EMBEDDED_LINK_RE = re.compile(
-    r"(?:https?://)?(?:www\.|m\.|v\.)?(?:bilibili\.com|b23\.tv|douyin\.com|iesdouyin\.com)/\S+",
+    r"(?:https?://)?(?:www\.|m\.|music\.|v\.)?(?:bilibili\.com|b23\.tv|douyin\.com|iesdouyin\.com|youtube\.com|youtu\.be)/\S+",
     re.I,
 )
 _BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
@@ -292,15 +311,31 @@ class VideoProcessor:
         platform_auto_caption）。「起点=平台字幕」时只放行人工字幕，
         「起点=AI字幕」时只放行自动字幕；None = 不过滤（auto 档）。
         """
+        try:
+            is_youtube = self.detect_source(url) == VideoSource.YOUTUBE
+        except ValueError:
+            is_youtube = False
+        tlang_rate_limited = False
         for language, track, source in self._subtitle_candidates(info, allow_sources):
+            track_url = str(track.get("url") or "")
+            if is_youtube and tlang_rate_limited and "tlang=" in track_url.lower():
+                continue
             try:
                 if track.get("data") is not None:
                     payload = str(track["data"])
                 else:
                     payload = await asyncio.to_thread(
-                        self._download_text, track["url"], url, cookie
+                        self._download_text,
+                        track_url,
+                        url,
+                        cookie,
+                        youtube=is_youtube,
                     )
                 segments = parse_subtitle_payload(payload, track.get("ext", "vtt"))
+            except urllib.error.HTTPError as exc:
+                if is_youtube and exc.code == 429 and "tlang=" in track_url.lower():
+                    tlang_rate_limited = True
+                continue
             except Exception:
                 continue
             if segments:
@@ -841,10 +876,15 @@ class VideoProcessor:
                 extra: dict[str, Any] = {}
                 if should_abort is not None:
                     extra["progress_hooks"] = [_abort_hook]
+                audio_format = (
+                    YOUTUBE_AUDIO_FORMAT
+                    if self.detect_source(url) == VideoSource.YOUTUBE
+                    else "bestaudio/best"
+                )
                 with self._ydl(
                     cookie,
                     cookie_domain=self._cookie_domain_for_url(url),
-                    format="bestaudio/best",
+                    format=audio_format,
                     outtmpl=str(task_dir / f"{media_name}.%(ext)s"),
                     noplaylist=True,
                     **extra,
@@ -920,7 +960,11 @@ class VideoProcessor:
                 notes_list.append(warning)
         task_dir = self._task_dir(task_id)
         stem = f"shot_{quality}"
-        format_selector = SHOT_QUALITY_FORMATS[quality]
+        format_selector = (
+            YOUTUBE_SHOT_QUALITY_FORMATS[quality]
+            if self.detect_source(url) == VideoSource.YOUTUBE
+            else SHOT_QUALITY_FORMATS[quality]
+        )
 
         def _abort_hook(status: dict[str, Any]) -> None:
             if should_abort is not None and should_abort():
@@ -1531,19 +1575,63 @@ class VideoProcessor:
             "ai-en",
         )
         format_preferences = ("json3", "json", "vtt", "srt")
+        seen_urls: set[tuple[str, str]] = set()
+        seen_inline: set[tuple[str, str, int]] = set()
+
+        def _is_translated(entry: dict[str, Any]) -> bool:
+            return "tlang=" in str(entry.get("url") or "").lower()
+
+        def _ordered_languages(
+            tracks: dict[str, Any], *, prioritize_orig: bool = False
+        ) -> list[str]:
+            ordered: list[str] = []
+            seen_langs: set[str] = set()
+
+            def _add(lang: str) -> None:
+                if lang not in seen_langs:
+                    seen_langs.add(lang)
+                    ordered.append(lang)
+
+            def _matches(lang: str, pref: str) -> bool:
+                low = lang.lower()
+                return low == pref or low.startswith(pref + "-")
+
+            if prioritize_orig:
+                for pref in language_preferences:
+                    for lang in tracks:
+                        if lang.lower().endswith("-orig") and _matches(lang, pref):
+                            _add(lang)
+                for lang in tracks:
+                    if lang.lower().endswith("-orig"):
+                        _add(lang)
+            for pref in language_preferences:
+                for lang in tracks:
+                    if _matches(lang, pref):
+                        _add(lang)
+            for lang in tracks:
+                _add(lang)
+            return ordered
+
         for source_key, source_name in (
             ("subtitles", "platform_subtitle"),
             ("automatic_captions", "platform_auto_caption"),
         ):
             tracks = info.get(source_key) or {}
-            for preferred_language in language_preferences:
-                matching_languages = [
-                    language
-                    for language in tracks
-                    if language.lower() == preferred_language
-                    or language.lower().startswith(preferred_language + "-")
-                ]
-                for language in matching_languages:
+            if not isinstance(tracks, dict) or not tracks:
+                continue
+            # 自动字幕：YouTube 往往把原语言（*-orig，无 tlang）和上百条机翻轨（tlang=...）
+            # 全塞进 automatic_captions，而 tlang= 轨极易被 timedtext 限流 429。
+            # 先走原语言/非机翻轨，全都拿不到时再退回机翻轨。
+            if source_key == "automatic_captions":
+                passes = (
+                    (False, _ordered_languages(tracks, prioritize_orig=True)),
+                    (True, _ordered_languages(tracks, prioritize_orig=False)),
+                )
+            else:
+                passes = ((None, _ordered_languages(tracks, prioritize_orig=False)),)
+
+            for want_translated, languages in passes:
+                for language in languages:
                     entries = tracks.get(language) or []
                     selected_source = (
                         "platform_auto_caption"
@@ -1551,31 +1639,48 @@ class VideoProcessor:
                         or language.lower().startswith("ai-")
                         else source_name
                     )
+                    if allow_sources is not None and selected_source not in allow_sources:
+                        continue
                     for extension in format_preferences:
-                        for entry in entries:
+                        for idx, entry in enumerate(entries):
                             has_content = entry.get("url") or entry.get("data") is not None
                             if not has_content or entry.get("ext", "").lower() != extension:
                                 continue
-                            if allow_sources is not None and selected_source not in allow_sources:
+                            if want_translated is not None and _is_translated(entry) != want_translated:
                                 continue
+                            url_val = str(entry.get("url") or "")
+                            if url_val:
+                                url_key = (selected_source, url_val)
+                                if url_key in seen_urls:
+                                    continue
+                                seen_urls.add(url_key)
+                            else:
+                                inline_key = (selected_source, language, idx)
+                                if inline_key in seen_inline:
+                                    continue
+                                seen_inline.add(inline_key)
                             yield language, entry, selected_source
 
     @staticmethod
     def _download_text(
         subtitle_url: str,
         referer: str,
-        cookie: dict[str, str] | None,
+        cookie: dict[str, Any] | None,
         extra_headers: dict[str, str] | None = None,
+        *,
+        youtube: bool = False,
     ) -> str:
         if subtitle_url.startswith("//"):
             subtitle_url = "https:" + subtitle_url
         headers = {
             "Referer": referer,
-            "User-Agent": VideoProcessor.BILI_USER_AGENT,
+            "User-Agent": (
+                VideoProcessor.DOUYIN_USER_AGENT if youtube else VideoProcessor.BILI_USER_AGENT
+            ),
         }
         if extra_headers:
             headers.update(extra_headers)
-        cookie_header = VideoProcessor._cookie_header(cookie)
+        cookie_header = VideoProcessor._cookie_header(cookie, youtube=youtube)
         if cookie_header:
             headers["Cookie"] = cookie_header
         request = urllib.request.Request(subtitle_url, headers=headers)
@@ -1583,8 +1688,147 @@ class VideoProcessor:
             return response.read().decode("utf-8-sig", errors="replace")
 
     @staticmethod
-    def _base_ydl_options(user_agent: str | None = None) -> dict[str, Any]:
-        return {
+    def _bundled_quickjs_path() -> Path | None:
+        """查找随程序内置的 QuickJS-ng（bin/qjs.exe）。"""
+        candidates: list[Path] = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "bin" / "qjs.exe")
+        candidates.append(Path(__file__).resolve().parent.parent / "bin" / "qjs.exe")
+        candidates.append(Path(sys.executable).resolve().parent / "bin" / "qjs.exe")
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    @staticmethod
+    def _detect_js_runtimes() -> dict[str, dict[str, Any]]:
+        """探测本机可用的 JS 运行时供 yt-dlp EJS 解 YouTube 挑战。
+
+        yt-dlp 2026+ 默认只认 deno；显式把本机已装的 deno/node/bun/quickjs 以及随包内置的
+        QuickJS-ng（bin/qjs.exe）报给它。装过 Node/Deno 的机器优先用系统运行时，普通无开发
+        环境的 Windows 便携版也能直接走内置 QuickJS-ng 解挑战。
+        """
+        runtimes: dict[str, dict[str, Any]] = {}
+        program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        candidates: tuple[tuple[str, tuple[str, ...], tuple[Path, ...]], ...] = (
+            ("deno", ("deno",), (Path.home() / ".deno" / "bin" / "deno.exe",)),
+            (
+                "node",
+                ("node",),
+                (
+                    Path(program_files) / "nodejs" / "node.exe",
+                    Path(program_files_x86) / "nodejs" / "node.exe",
+                ),
+            ),
+            ("bun", ("bun",), (Path.home() / ".bun" / "bin" / "bun.exe",)),
+        )
+        for runtime_name, bins, extra_paths in candidates:
+            found = next((path for name in bins if (path := shutil.which(name))), None)
+            if not found:
+                found = next((str(path) for path in extra_paths if path.is_file()), None)
+            if found:
+                runtimes[runtime_name] = {"path": found}
+        bundled_qjs = VideoProcessor._bundled_quickjs_path()
+        if bundled_qjs is not None:
+            runtimes["quickjs"] = {"path": str(bundled_qjs)}
+        else:
+            sys_qjs = next((path for name in ("qjs", "quickjs") if (path := shutil.which(name))), None)
+            if sys_qjs:
+                runtimes["quickjs"] = {"path": sys_qjs}
+        return runtimes
+
+    @staticmethod
+    def describe_js_runtimes() -> str:
+        """返回用于任务日志的脱敏 JS 运行时摘要（不含本机路径）。"""
+        runtimes = VideoProcessor._detect_js_runtimes()
+        if not runtimes:
+            return "无"
+        bundled = VideoProcessor._bundled_quickjs_path()
+        bundled_str = str(bundled) if bundled is not None else ""
+        labels: list[str] = []
+        for name, cfg in runtimes.items():
+            if name == "quickjs" and bundled_str and str(cfg.get("path") or "") == bundled_str:
+                labels.append("quickjs(内置)")
+            else:
+                labels.append(name)
+        return ", ".join(labels)
+
+    @staticmethod
+    def youtube_blocked_reason(error: Exception | str) -> str | None:
+        """识别 YouTube 风控/登录/地区/限流类错误，供友好报错按因提示。"""
+        text = str(error).lower()
+        normalized = text.replace("\u2019", "'").replace("`", "'")
+        if any(
+            marker in normalized
+            for marker in (
+                "sign in to confirm you're not a bot",
+                "confirm you're not a bot",
+                "not a bot",
+            )
+        ):
+            return "bot_check"
+        if any(
+            marker in normalized
+            for marker in (
+                "sign in to confirm your age",
+                "confirm your age",
+                "age-restricted",
+                "age restricted",
+            )
+        ):
+            return "age_restricted"
+        if any(
+            marker in normalized
+            for marker in (
+                "members-only",
+                "join this channel",
+                "this video is available to this channel's members",
+            )
+        ):
+            return "members_only"
+        if any(
+            marker in normalized
+            for marker in ("private video", "this video is private")
+        ):
+            return "private_video"
+        if any(
+            marker in normalized
+            for marker in (
+                "http error 429",
+                "429: too many requests",
+                "too many requests",
+            )
+        ):
+            return "rate_limit"
+        if any(
+            marker in normalized
+            for marker in (
+                "http error 403",
+                "403: forbidden",
+                "unable to download video data: http error 403",
+            )
+        ):
+            return "forbidden"
+        if any(
+            marker in normalized
+            for marker in (
+                "the page needs to be reloaded",
+                "requested format is not available",
+                "only images are available",
+            )
+        ):
+            return "format_unavailable"
+        return None
+
+    @staticmethod
+    def _base_ydl_options(
+        user_agent: str | None = None,
+        *,
+        for_youtube: bool = False,
+    ) -> dict[str, Any]:
+        options: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "noprogress": True,
@@ -1596,12 +1840,22 @@ class VideoProcessor:
             "extractor_retries": 3,
             "socket_timeout": 60,
             "continuedl": True,
-            "http_headers": {"User-Agent": user_agent or VideoProcessor.BILI_USER_AGENT},
         }
+        if for_youtube:
+            # YouTube 不覆盖 User-Agent：强塞 B 站旧 Chrome UA 会破坏 yt-dlp 各客户端与
+            # googlevideo CDN 的签名校验；同时自动启用本机可用 JS 运行时配合 yt-dlp-ejs。
+            runtimes = VideoProcessor._detect_js_runtimes()
+            if runtimes:
+                options["js_runtimes"] = runtimes
+        else:
+            options["http_headers"] = {
+                "User-Agent": user_agent or VideoProcessor.BILI_USER_AGENT
+            }
+        return options
 
     @staticmethod
     def _write_cookie_file(
-        cookie: dict[str, str] | None,
+        cookie: dict[str, Any] | None,
         domain: str = ".bilibili.com",
     ) -> Path | None:
         """把单个平台的登录态写成短生命周期 Netscape cookiefile。
@@ -1612,6 +1866,17 @@ class VideoProcessor:
         """
         if not cookie:
             return None
+        if domain == ".youtube.com":
+            raw_txt = str(cookie.get("cookies_txt") or "").strip()
+            if not raw_txt:
+                return None
+            if not raw_txt.startswith("# Netscape HTTP Cookie File"):
+                raw_txt = "# Netscape HTTP Cookie File\n" + raw_txt
+            fd, raw_path = tempfile.mkstemp(prefix="videotono-yt-cookies-", suffix=".txt")
+            os.close(fd)
+            path = Path(raw_path)
+            path.write_text(raw_txt.rstrip("\n") + "\n", encoding="utf-8")
+            return path
         if domain == ".bilibili.com":
             mapping = (
                 ("SESSDATA", cookie.get("sessdata")),
@@ -1649,13 +1914,18 @@ class VideoProcessor:
     @contextlib.contextmanager
     def _ydl(
         self,
-        cookie: dict[str, str] | None,
+        cookie: dict[str, Any] | None,
         cookie_domain: str = ".bilibili.com",
         **extra: Any,
     ) -> Iterator[yt_dlp.YoutubeDL]:
         """构造 YoutubeDL：cookie 走临时 cookiefile，退出时自动清理。"""
-        user_agent = self.DOUYIN_USER_AGENT if cookie_domain in {".douyin.com", ".iesdouyin.com"} else self.BILI_USER_AGENT
-        options = self._base_ydl_options(user_agent)
+        for_youtube = cookie_domain == ".youtube.com"
+        user_agent = (
+            self.DOUYIN_USER_AGENT
+            if cookie_domain in {".douyin.com", ".iesdouyin.com"}
+            else self.BILI_USER_AGENT
+        )
+        options = self._base_ydl_options(user_agent, for_youtube=for_youtube)
         cookie_file: Path | None = None
         try:
             cookie_file = self._write_cookie_file(cookie, cookie_domain)
@@ -1678,15 +1948,20 @@ class VideoProcessor:
             return ".iesdouyin.com"
         if host == "douyin.com" or host.endswith(".douyin.com"):
             return ".douyin.com"
+        if host == "youtube.com" or host.endswith(".youtube.com") or host == "youtu.be":
+            return ".youtube.com"
         return ".bilibili.com"
 
     @staticmethod
     def _cookie_header(
-        cookie: dict[str, str] | None,
+        cookie: dict[str, Any] | None,
         douyin: bool = False,
+        youtube: bool = False,
     ) -> str:
         if not cookie:
             return ""
+        if youtube:
+            return extract_youtube_cookie_header(str(cookie.get("cookies_txt") or ""))
         if douyin:
             names = (
                 "msToken", "ttwid", "odin_tt", "passport_csrf_token", "sid_guard",

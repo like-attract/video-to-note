@@ -52,3 +52,5 @@ Thumbs.db
 
 # 打包时由 scripts/fetch_embedding_model.py 下载的内置句向量模型（24MB，不入库）
 /models/
+# 打包时由 scripts/fetch_quickjs.py 下载的内置 QuickJS-ng 运行时（约 1.8MB，不入库）
+/bin/

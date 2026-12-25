@@ -136,6 +136,14 @@ class BackendClient:
             self._request, "POST", "/api/bili-credentials", json=credentials
         )
 
+    async def get_youtube_credentials(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._request, "GET", "/api/youtube-credentials")
+
+    async def save_youtube_credentials(self, cookies_txt: str) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._request, "POST", "/api/youtube-credentials", json={"cookies_txt": cookies_txt}
+        )
+
     def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         try:
             response = self._client.request(method, f"{self.base_url}{path}", **kwargs)
@@ -233,6 +241,18 @@ class InProcessBackend:
         from .main import BiliCredentialsPayload, save_bili_credentials
 
         return await save_bili_credentials(BiliCredentialsPayload(**credentials))
+
+    async def get_youtube_credentials(self) -> dict[str, Any]:
+        from .main import get_youtube_credentials
+
+        return await get_youtube_credentials()
+
+    async def save_youtube_credentials(self, cookies_txt: str) -> dict[str, Any]:
+        from .main import YouTubeCredentialsPayload, save_youtube_credentials
+
+        return await save_youtube_credentials(
+            YouTubeCredentialsPayload(cookies_txt=cookies_txt)
+        )
 
 
 _backend: BackendClient | InProcessBackend | None = None
@@ -639,11 +659,35 @@ async def save_bilibili_credentials(
 
 
 @mcp.tool()
+async def save_youtube_cookies(cookies_txt: str) -> dict[str, Any]:
+    """把 YouTube 的 Netscape 格式 cookies.txt 保存到本机（与 API Key 同一套本机加密）。
+
+    用于解决 YouTube 触发机器人验证（Sign in to confirm you're not a bot）或年龄限制。
+    仅提取并保留 youtube.com / google.com 域名条目，使用 DPAPI 加密写入
+    workspace/youtube_credentials.json（绝不回显原文）；保存后处理 YouTube 视频自动携带。
+    """
+    status = await _get_backend().save_youtube_credentials(cookies_txt)
+    return {
+        "saved": bool(status.get("saved", True)),
+        "cookie_count": int(status.get("cookie_count") or 0),
+        "has_login_cookies": bool(status.get("has_login_cookies")),
+        "hint": (
+            "已加密保存到本机，之后处理 YouTube 视频将自动携带。"
+            if status.get("has_login_cookies")
+            else "已保存到本机，但未检测到登录态 Cookie（SID/LOGIN_INFO）；如仍触发机器人验证请登录 YouTube 后重新导出。"
+        ),
+    }
+
+
+@mcp.tool()
 async def get_saved_config() -> dict[str, Any]:
-    """查看本机已保存的 LLM 配置与 B 站凭据状态（敏感信息脱敏显示）。"""
-    llm = await _get_backend().get_llm_config()
-    keys = await _get_backend().list_llm_keys()
-    bili = await _get_backend().get_bili_credentials()
+    """查看本机已保存的 LLM 配置、B 站与 YouTube 凭据状态（敏感信息脱敏显示）。"""
+    backend = _get_backend()
+    llm = await backend.get_llm_config()
+    keys = await backend.list_llm_keys()
+    bili = await backend.get_bili_credentials()
+    yt_getter = getattr(backend, "get_youtube_credentials", None)
+    youtube = await yt_getter() if callable(yt_getter) else {"saved": False}
     return {
         "llm_config": {
             "saved": bool(llm.get("saved")),
@@ -666,6 +710,12 @@ async def get_saved_config() -> dict[str, Any]:
         "bilibili_credentials": {
             "saved": bool(bili.get("saved")),
             "sessdata_masked": bili.get("sessdata_masked"),
+        },
+        "youtube_credentials": {
+            "saved": bool(youtube.get("saved")),
+            "cookie_count": int(youtube.get("cookie_count") or 0),
+            "has_login_cookies": bool(youtube.get("has_login_cookies")),
+            "source": youtube.get("source"),
         },
     }
 

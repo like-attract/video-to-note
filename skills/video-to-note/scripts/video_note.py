@@ -273,7 +273,7 @@ def find_service(server_cmd: str = "") -> str:
         die(
             "本机 8000-8019 端口没有发现 VideoToNo 服务，也不知道该怎么启动它。\n"
             "请向用户要一次便携版 exe 的完整路径（只需一次，之后会自动记住并后台拉起），"
-            '本次带上：--server-cmd "<……VideoToNo-portable.exe>"；'
+            '本次带上：--server-cmd "<……VideoToNo.exe>"；'
             f"也可以设环境变量 {SERVER_CMD_ENV}，或由用户自己启动 VideoToNo。\n"
             f"（记住的路径存在 {server_cmd_file()}）"
         )
