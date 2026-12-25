@@ -1,7 +1,7 @@
 <p align="center">
   <img src="sources/icon.png" width="96" alt="VideoToNo 图标">
 </p>
-<h1 align="center">VideoToNo v1.5.2</h1>
+<h1 align="center">VideoToNo v1.5.3</h1>
 
 <p align="center"><em>把视频变成可回看的 Markdown 笔记</em></p>
 
@@ -17,16 +17,17 @@ VideoToNo 把「视频 → 结构化笔记」这条链路做成了一个**本地
 
 > 🤖 **Agent Skill 已上线**：把仓库里的 `skills/video-to-note/` 目录复制到 agent 的技能目录（WorkBuddy 是 `C:/Users/用户名/.workbuddy-ai/skills/`，Claude Code / pi 见各自约定），即可一句话生成视频笔记。**Skill 只是遥控器，本机要先有 VideoToNo**（便携版 exe 即可，不用先打开）。WorkBuddy 还能直接接本机 MCP，两条路的装法见下方「MCP / AI 客户端」与「Agent Skill」。详见 `skills/video-to-note/SKILL.md`。
 
-## 🆕 What's New（v1.5.0 → v1.5.2）
+## 🆕 What's New（v1.5.2 → v1.5.3）
 
-- **新 AI 客户端又能连上 MCP 了**：DSH、新版 Codex、Claude Code 只认 Streamable HTTP，之前只开了旧 SSE 端点所以连不上。现在同一个端口两条都在：新地址 `http://127.0.0.1:8000/mcp`（Streamable HTTP），旧地址 `http://127.0.0.1:8000/mcp/sse` 继续可用；侧栏「让 agent 接入（MCP）」卡片同步更新。
-- **每一行都能对上时间了**：字幕对齐从「只看单条字幕」改成「按窗口把相邻几条字幕并起来一起打分」，一段话被平台拆成好几条碎字幕时也能命中正确位置；被改写措辞的行还能靠本地句向量语义对齐找回来（bge-small 内置、bge-base 可一键下载）。对不上的行按本节字幕插值，不再整篇共用一个秒数，界面会把这些行的时间弱化显示。
-- **Word 导出更像正式文档**：新增「公文样式」，按 GB/T 9704 排版（页边距、正文三号仿宋固定行距 28 磅、标题二号小标宋、四级序号、可选目录、页码从正文起算）；笔记里的公式（行内与块级）不再以原文导出，而是转成 Word 原生公式，可以直接用 Word 自带的公式编辑器（Alt+=）点开修改，不需要 MathType。
-- **列表里的图片独立成块**：列表行下方插入的图片不再被并进列表项（那会让截图挂在错误的行上），历史笔记自动迁移并备份原文件；图片行的悬停操作支持替换与删除。
+- **YouTube 链接更好用了**：新增「YouTube 访问凭据（可选）」面板，支持在独立浏览器窗口一键登录或导入 `cookies.txt`（本机加密保存），遇到机器人验证或年龄限制时按引导即可过风控；便携包内置轻量 JS 运行时，没装 Node.js / Deno 的电脑也能直接解析、取字幕与下载；自动字幕优先原语言轨、音视频优先直连流，显著减少 403/429 与卡顿。
+- **应用内一键更新 + 固定名便携 zip**：自本版起 Release 改发 `VideoToNo-1.5.3-windows-x64.zip`（内含固定名 `VideoToNo.exe`），解压后桌面快捷方式与 Agent Skill 路径长期固定不断链；后续检测到新版本时可在弹窗内直接后台下载（断点续传 + SHA-256 校验），就绪后一键重启切换；启动自检增加 12 小时本地冷却缓存，点击左上角版本号可随时手动检查更新。
+- **修复「忽略本次更新」重启后失效**：忽略某版本后重新打开不再反复弹窗，直到出现更新版本或手动点击检查；同时修复侧栏切换「仅转录字幕 / 生成笔记」时截图子项显隐错乱。
 - 其他一些细节与小问题修复。
 
 <details>
-<summary>历史版本摘要（v1.5.0 及更早）</summary>
+<summary>历史版本摘要（v1.5.2 及更早）</summary>
+
+- **v1.5.2**：MCP 同端口补齐 Streamable HTTP（`/mcp`）与旧 SSE 共存；字幕对齐升级为相邻窗口打分 + 本地句向量语义对齐（bge-small 内置、bge-base 可下载）；Word 导出新增 GB/T 9704 公文样式并将行内/块级公式转为原生 Word 公式（OMML）；列表图片独立成块与 B 站清晰度检测修正。
 
 - **v1.5.0**：截图三档（定位 / 定时）与「截图素材源」面板；在线语音识别（OpenAI 兼容 / 阿里云 / 腾讯云）；A4 Word 版式、表格表头底纹、引用块竖线；左侧栏可收起、最近任务批量清理。
 
@@ -74,9 +75,9 @@ VideoToNo 把「视频 → 结构化笔记」这条链路做成了一个**本地
 
 ## 🚀 便携版下载（推荐）
 
-普通用户无需安装 Python 或配置开发环境，直接下载 [最新 Release](https://github.com/like-attract/video-to-note/releases/latest) 中的 `VideoToNo-1.5.2-portable.exe`：
+普通用户无需安装 Python 或配置开发环境，直接下载 [最新 Release](https://github.com/like-attract/video-to-note/releases/latest) 中的 `VideoToNo-1.5.3-windows-x64.zip`：
 
-1. 下载并双击 exe；
+1. 下载压缩包并解压出固定名 `VideoToNo.exe`，双击运行（后续版本可直接在软件内一键更新，快捷方式与数据均保留）；
 2. 等待浏览器自动打开本地页面；
 3. 粘贴视频链接或上传本地文件：要成品笔记就先填 Provider、模型和 API Key；**只要带时间轴的字幕稿，选「仅转录字幕」即可，什么都不用填**；
 4. 等待生成笔记或字幕稿。
